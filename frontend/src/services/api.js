@@ -84,3 +84,75 @@ export async function generateImpactPlan(repositoryId, analysisId) {
   );
   return response.data;
 }
+
+export async function fetchFlagsmithStatus() {
+  const response = await apiClient.get('/api/flagsmith/status');
+  return response.data;
+}
+
+export async function fetchFlagsmithProjects() {
+  const response = await apiClient.get('/api/flagsmith/projects');
+  return response.data;
+}
+
+export async function fetchFlagsmithEnvironments(projectId) {
+  const response = await apiClient.get('/api/flagsmith/environments', {
+    params: { projectId },
+  });
+  return response.data;
+}
+
+export async function fetchFlagsmithFeatures(projectId, includeStates = true) {
+  const response = await apiClient.get('/api/flagsmith/features', {
+    params: { projectId, includeStates },
+  });
+  return response.data;
+}
+
+export async function createReleaseProposal(repositoryId, payload) {
+  const response = await apiClient.post(
+    `/api/repos/${repositoryId}/release-proposals`,
+    payload
+  );
+  return response.data;
+}
+
+export async function fetchReleaseProposals(repositoryId) {
+  const response = await apiClient.get(`/api/repos/${repositoryId}/release-proposals`);
+  return response.data;
+}
+
+export async function approveReleaseProposal(repositoryId, proposalId) {
+  const response = await apiClient.post(
+    `/api/repos/${repositoryId}/release-proposals/${proposalId}/approve`
+  );
+  return response.data;
+}
+
+export async function fetchApprovalStatus(repositoryId, proposalId) {
+  const response = await apiClient.get(
+    `/api/repos/${repositoryId}/release-proposals/${proposalId}/approval-status`
+  );
+  return response.data;
+}
+
+export async function invalidateProposalApproval(repositoryId, proposalId, reason) {
+  const response = await apiClient.post(
+    `/api/repos/${repositoryId}/release-proposals/${proposalId}/invalidate-approval`,
+    { reason }
+  );
+  return response.data;
+}
+
+export async function executeReleaseProposal(repositoryId, proposalId, approvalToken) {
+  const response = await apiClient.post(
+    `/api/repos/${repositoryId}/release-proposals/${proposalId}/execute`,
+    { approvalToken }
+  );
+  return response.data;
+}
+
+export async function fetchReleaseExecutions(repositoryId) {
+  const response = await apiClient.get(`/api/repos/${repositoryId}/release-executions`);
+  return response.data;
+}

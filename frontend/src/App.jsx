@@ -6,6 +6,7 @@ import RepositorySummary from './components/RepositorySummary';
 import ArchitectureExplorer from './components/ArchitectureExplorer';
 import DataFlowExplorer from './components/DataFlowExplorer';
 import CodebaseTimeMachine from './components/time-machine/CodebaseTimeMachine';
+import FeatureReleaseCenter from './components/release/FeatureReleaseCenter';
 import PillarsSection from './components/PillarsSection';
 import {
   analyzeRepository,
@@ -146,6 +147,7 @@ export default function App() {
           <CodebaseTimeMachine repositoryId={ingestedRepo.id} graph={graph} />
         )}
 
+        <FeatureReleaseCenter repositoryId={ingestedRepo?.id || null} />
         <PillarsSection />
       </main>
     </div>

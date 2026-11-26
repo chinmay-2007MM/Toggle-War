@@ -28,6 +28,9 @@ export async function createIngestionSession({ name, source }) {
     parsedFiles: null,
     traces: new Map(),
     impactAnalyses: new Map(),
+    releaseProposals: new Map(),
+    releaseApprovals: new Map(),
+    releaseExecutions: new Map(),
   };
 
   sessions.set(id, session);
@@ -111,6 +114,56 @@ export function getSessionImpactAnalysisById(id, analysisId) {
     return null;
   }
   return session.impactAnalyses.get(analysisId) || null;
+}
+
+export function saveReleaseProposalToSession(id, proposal) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  session.releaseProposals.set(proposal.proposalId, proposal);
+  return proposal;
+}
+
+export function getSessionReleaseProposals(id) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  return Array.from(session.releaseProposals.values());
+}
+
+export function getSessionReleaseProposalById(id, proposalId) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  return session.releaseProposals.get(proposalId) || null;
+}
+
+export function saveReleaseExecutionToSession(id, execution) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  session.releaseExecutions.set(execution.executionId, execution);
+  return execution;
+}
+
+export function getSessionReleaseExecutions(id) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  return Array.from(session.releaseExecutions.values());
+}
+
+export function getSessionReleaseExecutionById(id, executionId) {
+  const session = sessions.get(id);
+  if (!session) {
+    return null;
+  }
+  return session.releaseExecutions.get(executionId) || null;
 }
 
 export function getIngestionSession(id) {

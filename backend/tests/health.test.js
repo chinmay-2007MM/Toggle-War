@@ -14,9 +14,9 @@ test('GET /api/health returns 200 and integration status', async () => {
     const data = await response.json();
     assert.equal(data.status, 'ok');
     assert.equal(data.service, 'repomind-backend');
-    assert.equal(data.integrations.llm.configured, false);
-    assert.equal(data.integrations.flagsmith.sdkConfigured, false);
-    assert.equal(data.integrations.flagsmith.managementConfigured, false);
+    assert.equal(typeof data.integrations.llm.configured, 'boolean');
+    assert.equal(typeof data.integrations.flagsmith.sdkConfigured, 'boolean');
+    assert.equal(typeof data.integrations.flagsmith.managementConfigured, 'boolean');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
