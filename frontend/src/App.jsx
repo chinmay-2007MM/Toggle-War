@@ -1,22 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
 import ShaderBackground from './components/ShaderBackground';
 import Navbar from './components/Navbar';
+import LandingPage from './components/LandingPage';
 import HeroSection from './components/HeroSection';
 import RepositorySummary from './components/RepositorySummary';
 import ArchitectureExplorer from './components/ArchitectureExplorer';
 import DataFlowExplorer from './components/DataFlowExplorer';
 import CodebaseTimeMachine from './components/time-machine/CodebaseTimeMachine';
 import FeatureReleaseCenter from './components/release/FeatureReleaseCenter';
-import PillarsSection from './components/PillarsSection';
+import AboutPage from './components/AboutPage';
+import Footer from './components/Footer';
 import {
   analyzeRepository,
   fetchHealthStatus,
   fetchRepositoryGraph,
 } from './services/api';
 
+const VALID_PAGES = new Set(['landing', 'workspace', 'release', 'about']);
+
+function getInitialPage() {
+  const hash = window.location.hash.replace('#', '').trim();
+  return VALID_PAGES.has(hash) ? hash : 'landing';
+}
+
 export default function App() {
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
+  const [activePage, setActivePage] = useState(getInitialPage);
   const [ingestedRepo, setIngestedRepo] = useState(null);
   const [analysis, setAnalysis] = useState(null);
   const [graph, setGraph] = useState(null);
@@ -38,6 +48,27 @@ export default function App() {
   useEffect(() => {
     loadHealth();
   }, [loadHealth]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const hash = window.location.hash.replace('#', '').trim();
+      if (VALID_PAGES.has(hash)) {
+        setActivePage(hash);
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const handleNavigate = useCallback((pageId, tabId = null) => {
+    if (VALID_PAGES.has(pageId)) {
+      setActivePage(pageId);
+      window.location.hash = pageId;
+    }
+    if (tabId) {
+      setActiveWorkspaceTab(tabId);
+    }
+  }, []);
 
   const runAstAnalysis = useCallback(
     async (repository) => {
@@ -80,76 +111,104 @@ export default function App() {
   };
 
   return (
-    <div className="relative min-h-screen text-zinc-100">
+    <div className="relative flex min-h-screen flex-col text-zinc-100">
       <ShaderBackground />
-      <Navbar health={health} healthError={healthError} />
-      <main>
-        <HeroSection
-          health={health}
-          healthError={healthError}
-          onRefreshHealth={loadHealth}
-          onRepositoryIngested={handleRepositoryIngested}
-        />
-        <RepositorySummary
-          repository={ingestedRepo}
-          analysis={analysis}
-          isAnalyzing={isAnalyzing}
-          analysisError={analysisError}
-          onRunAnalysis={() => runAstAnalysis(ingestedRepo)}
-          onReset={handleReset}
-        />
+      <Navbar
+        health={health}
+        healthError={healthError}
+        activePage={activePage}
+        onNavigate={handleNavigate}
+      />
 
-        {graph && (
-          <div className="mx-auto mb-6 flex max-w-7xl items-center gap-2 px-6">
-            <button
-              type="button"
-              onClick={() => setActiveWorkspaceTab('architecture')}
-              className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
-                activeWorkspaceTab === 'architecture'
-                  ? 'border-cyan-400/40 bg-cyan-500/15 text-white'
-                  : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
-              }`}
-            >
-              Architecture Graph
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveWorkspaceTab('dataflow')}
-              className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
-                activeWorkspaceTab === 'dataflow'
-                  ? 'border-cyan-400/40 bg-cyan-500/15 text-white'
-                  : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
-              }`}
-            >
-              Data-Flow Tracer
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveWorkspaceTab('timemachine')}
-              className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
-                activeWorkspaceTab === 'timemachine'
-                  ? 'border-cyan-400/40 bg-cyan-500/15 text-white'
-                  : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
-              }`}
-            >
-              Codebase Time Machine
-            </button>
+      <main className="flex-1">
+        {activePage === 'landing' && <LandingPage onNavigate={handleNavigate} />}
+
+        {activePage === 'workspace' && (
+          <div className="animate-fade-up">
+            <HeroSection
+              health={health}
+              healthError={healthError}
+              onRefreshHealth={loadHealth}
+              onRepositoryIngested={handleRepositoryIngested}
+            />
+            <RepositorySummary
+              repository={ingestedRepo}
+              analysis={analysis}
+              isAnalyzing={isAnalyzing}
+              analysisError={analysisError}
+              onRunAnalysis={() => runAstAnalysis(ingestedRepo)}
+              onReset={handleReset}
+            />
+
+            {graph && (
+              <div className="mx-auto mb-6 flex max-w-7xl flex-wrap items-center gap-2 px-6">
+                <button
+                  type="button"
+                  onClick={() => setActiveWorkspaceTab('architecture')}
+                  className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
+                    activeWorkspaceTab === 'architecture'
+                      ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-white'
+                      : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Architecture Graph
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveWorkspaceTab('dataflow')}
+                  className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
+                    activeWorkspaceTab === 'dataflow'
+                      ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-white'
+                      : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Data-Flow Tracer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveWorkspaceTab('timemachine')}
+                  className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
+                    activeWorkspaceTab === 'timemachine'
+                      ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-white'
+                      : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Codebase Time Machine
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('release')}
+                  className="ml-auto rounded-xl border border-[#B8F227]/35 bg-[#B8F227]/10 px-4 py-2 font-mono text-xs text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
+                >
+                  Open Flagsmith Release Center →
+                </button>
+              </div>
+            )}
+
+            {graph && activeWorkspaceTab === 'architecture' && (
+              <ArchitectureExplorer graph={graph} analysis={analysis} />
+            )}
+            {graph && activeWorkspaceTab === 'dataflow' && (
+              <DataFlowExplorer repositoryId={ingestedRepo.id} />
+            )}
+            {graph && activeWorkspaceTab === 'timemachine' && (
+              <CodebaseTimeMachine repositoryId={ingestedRepo.id} graph={graph} />
+            )}
           </div>
         )}
 
-        {graph && activeWorkspaceTab === 'architecture' && (
-          <ArchitectureExplorer graph={graph} analysis={analysis} />
-        )}
-        {graph && activeWorkspaceTab === 'dataflow' && (
-          <DataFlowExplorer repositoryId={ingestedRepo.id} />
-        )}
-        {graph && activeWorkspaceTab === 'timemachine' && (
-          <CodebaseTimeMachine repositoryId={ingestedRepo.id} graph={graph} />
+        {activePage === 'release' && (
+          <div className="animate-fade-up pt-10">
+            <FeatureReleaseCenter repositoryId={ingestedRepo?.id || null} />
+          </div>
         )}
 
-        <FeatureReleaseCenter repositoryId={ingestedRepo?.id || null} />
-        <PillarsSection />
+        {activePage === 'about' && (
+          <AboutPage health={health} onNavigate={handleNavigate} />
+        )}
       </main>
+
+      <Footer health={health} onNavigate={handleNavigate} />
     </div>
   );
 }
