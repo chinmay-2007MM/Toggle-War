@@ -5,6 +5,7 @@ import {
   invalidateApproval,
 } from '../services/featureApprovalService.js';
 import { executeApprovedProposal } from '../services/featureReleaseExecutionService.js';
+import { buildAuditTimeline } from '../services/releaseAuditService.js';
 import {
   getIngestionSession,
   getSessionReleaseExecutionById,
@@ -275,6 +276,40 @@ export function handleGetReleaseExecutionById(req, res, next) {
     res.status(200).json({
       success: true,
       execution,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function handleGetReleaseAudit(req, res, next) {
+  try {
+    const { repositoryId } = req.params;
+    const session = getIngestionSession(repositoryId);
+
+    if (!session) {
+      res.status(404).json({
+        success: false,
+        error: 'Repository session not found or expired.',
+        code: 'SESSION_NOT_FOUND',
+      });
+      return;
+    }
+
+    const { eventType, status, featureName, operation, page, limit } = req.query || {};
+    const audit = buildAuditTimeline(session, {
+      eventType,
+      status,
+      featureName,
+      operation,
+      page,
+      limit,
+    });
+
+    res.status(200).json({
+      success: true,
+      repositoryId,
+      ...audit,
     });
   } catch (err) {
     next(err);

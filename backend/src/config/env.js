@@ -35,6 +35,11 @@ export const env = {
     model: process.env.LLM_MODEL || '',
     isConfigured: Boolean(process.env.LLM_API_KEY),
   },
+  gemini: {
+    apiKey: process.env.GEMINI_API_KEY || '',
+    model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+    isConfigured: Boolean(process.env.GEMINI_API_KEY),
+  },
   flagsmith: {
     enabled: process.env.FLAGSMITH_ENABLED
       ? process.env.FLAGSMITH_ENABLED === 'true'

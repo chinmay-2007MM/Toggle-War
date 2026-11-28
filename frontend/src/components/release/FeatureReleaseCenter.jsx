@@ -13,6 +13,7 @@ import ImpactAnalysisSelector from './ImpactAnalysisSelector';
 import ReleaseProposalForm from './ReleaseProposalForm';
 import ReleaseProposalPreview from './ReleaseProposalPreview';
 import ReleaseExecutionResult from './ReleaseExecutionResult';
+import ReleaseAuditHistory from './ReleaseAuditHistory';
 
 export default function FeatureReleaseCenter({ repositoryId }) {
   const [statusData, setStatusData] = useState(null);
@@ -30,6 +31,7 @@ export default function FeatureReleaseCenter({ repositoryId }) {
   const [proposals, setProposals] = useState([]);
   const [activeProposal, setActiveProposal] = useState(null);
   const [latestExecution, setLatestExecution] = useState(null);
+  const [auditRefreshKey, setAuditRefreshKey] = useState(0);
 
   const loadFeaturesForProject = useCallback(async (projId) => {
     if (!projId) return;
@@ -246,6 +248,7 @@ export default function FeatureReleaseCenter({ repositoryId }) {
               onProposalCreated={(prop) => {
                 setProposals((prev) => [...prev, prop]);
                 setActiveProposal(prop);
+                setAuditRefreshKey((k) => k + 1);
               }}
             />
 
@@ -277,14 +280,18 @@ export default function FeatureReleaseCenter({ repositoryId }) {
                 setProposals((prev) =>
                   prev.map((p) => (p.proposalId === updated.proposalId ? updated : p))
                 );
+                setAuditRefreshKey((k) => k + 1);
               }}
               onExecutionCompleted={(execRecord) => {
                 setLatestExecution(execRecord);
                 loadFeaturesForProject(selectedProjectId);
+                setAuditRefreshKey((k) => k + 1);
               }}
             />
 
             <ReleaseExecutionResult execution={latestExecution} />
+
+            <ReleaseAuditHistory repositoryId={repositoryId} refreshKey={auditRefreshKey} />
           </>
         )}
       </div>

@@ -156,3 +156,17 @@ export async function fetchReleaseExecutions(repositoryId) {
   const response = await apiClient.get(`/api/repos/${repositoryId}/release-executions`);
   return response.data;
 }
+
+export async function fetchReleaseAudit(repositoryId, params = {}) {
+  const response = await apiClient.get(`/api/repos/${repositoryId}/release-audit`, {
+    params,
+  });
+  return response.data;
+}
+
+export async function askRepositoryChat(repositoryId, question) {
+  const response = await apiClient.post(`/api/repos/${repositoryId}/chat`, {
+    question,
+  });
+  return response.data;
+}

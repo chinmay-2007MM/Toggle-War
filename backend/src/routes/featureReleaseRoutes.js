@@ -4,6 +4,7 @@ import {
   handleCreateReleaseProposal,
   handleExecuteReleaseProposal,
   handleGetApprovalStatus,
+  handleGetReleaseAudit,
   handleGetReleaseExecutionById,
   handleGetReleaseProposalById,
   handleInvalidateApproval,
@@ -25,5 +26,6 @@ router.post(
 router.post('/:repositoryId/release-proposals/:proposalId/execute', handleExecuteReleaseProposal);
 router.get('/:repositoryId/release-executions', handleListReleaseExecutions);
 router.get('/:repositoryId/release-executions/:executionId', handleGetReleaseExecutionById);
+router.get('/:repositoryId/release-audit', handleGetReleaseAudit);
 
 export default router;

@@ -7,6 +7,7 @@ import RepositorySummary from './components/RepositorySummary';
 import ArchitectureExplorer from './components/ArchitectureExplorer';
 import DataFlowExplorer from './components/DataFlowExplorer';
 import CodebaseTimeMachine from './components/time-machine/CodebaseTimeMachine';
+import RepositoryAssistant from './components/RepositoryAssistant';
 import FeatureReleaseCenter from './components/release/FeatureReleaseCenter';
 import AboutPage from './components/AboutPage';
 import Footer from './components/Footer';
@@ -177,6 +178,17 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveWorkspaceTab('assistant')}
+                  className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
+                    activeWorkspaceTab === 'assistant'
+                      ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-white'
+                      : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  AI Assistant
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleNavigate('release')}
                   className="ml-auto rounded-xl border border-[#B8F227]/35 bg-[#B8F227]/10 px-4 py-2 font-mono text-xs text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
                 >
@@ -193,6 +205,13 @@ export default function App() {
             )}
             {graph && activeWorkspaceTab === 'timemachine' && (
               <CodebaseTimeMachine repositoryId={ingestedRepo.id} graph={graph} />
+            )}
+            {graph && activeWorkspaceTab === 'assistant' && (
+              <RepositoryAssistant
+                repositoryId={ingestedRepo.id}
+                repositoryName={ingestedRepo.name}
+                onOpenArchitecture={() => setActiveWorkspaceTab('architecture')}
+              />
             )}
           </div>
         )}
