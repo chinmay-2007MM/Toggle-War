@@ -7,6 +7,8 @@ import {
 import { executeApprovedProposal } from '../services/featureReleaseExecutionService.js';
 import { buildAuditTimeline } from '../services/releaseAuditService.js';
 import {
+  beginSessionOperation,
+  endSessionOperation,
   getIngestionSession,
   getSessionReleaseExecutionById,
   getSessionReleaseExecutions,
@@ -16,19 +18,19 @@ import {
 } from '../services/sessionStore.js';
 
 export async function handleCreateReleaseProposal(req, res, next) {
+  const { repositoryId } = req.params;
+  const session = beginSessionOperation(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId } = req.params;
-    const session = getIngestionSession(repositoryId);
-
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     const proposal = await createReleaseProposal(session, req.body);
     saveReleaseProposalToSession(repositoryId, proposal);
 
@@ -47,6 +49,8 @@ export async function handleCreateReleaseProposal(req, res, next) {
       return;
     }
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 
@@ -108,19 +112,19 @@ export function handleGetReleaseProposalById(req, res, next) {
 }
 
 export async function handleApproveReleaseProposal(req, res, next) {
+  const { repositoryId, proposalId } = req.params;
+  const session = beginSessionOperation(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId, proposalId } = req.params;
-    const session = getIngestionSession(repositoryId);
-
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     // Retrieve proposal strictly from backend session store; ignore frontend operation overrides
     const result = await createApproval(session, proposalId);
 
@@ -132,6 +136,8 @@ export async function handleApproveReleaseProposal(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 
@@ -190,29 +196,29 @@ export function handleInvalidateApproval(req, res, next) {
 }
 
 export async function handleExecuteReleaseProposal(req, res, next) {
+  const { repositoryId, proposalId } = req.params;
+  const { approvalToken } = req.body || {};
+
+  if (typeof approvalToken !== 'string' || !approvalToken.trim()) {
+    res.status(400).json({
+      success: false,
+      error: 'approvalToken is required to execute a release proposal.',
+      code: 'MISSING_APPROVAL_TOKEN',
+    });
+    return;
+  }
+
+  const session = beginSessionOperation(repositoryId);
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId, proposalId } = req.params;
-    const { approvalToken } = req.body || {};
-
-    const session = getIngestionSession(repositoryId);
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
-    if (typeof approvalToken !== 'string' || !approvalToken.trim()) {
-      res.status(400).json({
-        success: false,
-        error: 'approvalToken is required to execute a release proposal.',
-        code: 'MISSING_APPROVAL_TOKEN',
-      });
-      return;
-    }
-
     const execution = await executeApprovedProposal(session, proposalId, approvalToken);
     const httpStatus = execution.status === 'SUCCESS' ? 200 : 502;
 
@@ -222,6 +228,8 @@ export async function handleExecuteReleaseProposal(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 

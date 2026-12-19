@@ -5,6 +5,8 @@ import { traceRepositoryDataFlow } from '../services/dataFlowTracingService.js';
 import { analyzeChangeImpact } from '../services/changeImpactService.js';
 import { generateChangePlan } from '../services/changePlanningService.js';
 import {
+  beginSessionOperation,
+  endSessionOperation,
   getIngestionSession,
   getSessionImpactAnalyses,
   getSessionImpactAnalysisById,
@@ -43,19 +45,19 @@ export async function handleZipIngest(req, res, next) {
 }
 
 export async function handleAnalyzeRepository(req, res, next) {
+  const { repositoryId } = req.params;
+  const session = beginSessionOperation(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId } = req.params;
-    const session = getIngestionSession(repositoryId);
-
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     const result = await analyzeRepositorySession(session);
     saveAnalysisToSession(repositoryId, result);
 
@@ -65,6 +67,8 @@ export async function handleAnalyzeRepository(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 
@@ -134,29 +138,29 @@ export function handleGetRepositoryAnalysis(req, res, next) {
 }
 
 export async function handleTraceRepository(req, res, next) {
+  const { repositoryId } = req.params;
+  const { query } = req.body || {};
+
+  if (typeof query !== 'string' || !query.trim()) {
+    res.status(400).json({
+      success: false,
+      error: 'A non-empty trace query string is required.',
+      code: 'INVALID_TRACE_QUERY',
+    });
+    return;
+  }
+
+  const session = beginSessionOperation(repositoryId);
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId } = req.params;
-    const { query } = req.body || {};
-
-    if (typeof query !== 'string' || !query.trim()) {
-      res.status(400).json({
-        success: false,
-        error: 'A non-empty trace query string is required.',
-        code: 'INVALID_TRACE_QUERY',
-      });
-      return;
-    }
-
-    const session = getIngestionSession(repositoryId);
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     if (!session.parsedFiles) {
       const result = await analyzeRepositorySession(session);
       saveAnalysisToSession(repositoryId, result);
@@ -171,6 +175,8 @@ export async function handleTraceRepository(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 
@@ -232,29 +238,29 @@ export function handleGetTraceById(req, res, next) {
 }
 
 export async function handleImpactAnalysis(req, res, next) {
+  const { repositoryId } = req.params;
+  const { target } = req.body || {};
+
+  if (!target || typeof target.value !== 'string' || !target.value.trim()) {
+    res.status(400).json({
+      success: false,
+      error: 'A valid target object ({ type, value }) is required.',
+      code: 'INVALID_IMPACT_TARGET',
+    });
+    return;
+  }
+
+  const session = beginSessionOperation(repositoryId);
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId } = req.params;
-    const { target } = req.body || {};
-
-    if (!target || typeof target.value !== 'string' || !target.value.trim()) {
-      res.status(400).json({
-        success: false,
-        error: 'A valid target object ({ type, value }) is required.',
-        code: 'INVALID_IMPACT_TARGET',
-      });
-      return;
-    }
-
-    const session = getIngestionSession(repositoryId);
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     if (!session.graph) {
       const result = await analyzeRepositorySession(session);
       saveAnalysisToSession(repositoryId, result);
@@ -279,6 +285,8 @@ export async function handleImpactAnalysis(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }
 
@@ -340,19 +348,19 @@ export function handleGetImpactAnalysisById(req, res, next) {
 }
 
 export async function handleGenerateChangePlan(req, res, next) {
+  const { repositoryId, analysisId } = req.params;
+  const session = beginSessionOperation(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
   try {
-    const { repositoryId, analysisId } = req.params;
-    const session = getIngestionSession(repositoryId);
-
-    if (!session) {
-      res.status(404).json({
-        success: false,
-        error: 'Repository session not found or expired.',
-        code: 'SESSION_NOT_FOUND',
-      });
-      return;
-    }
-
     const impactAnalysis = getSessionImpactAnalysisById(repositoryId, analysisId);
     if (!impactAnalysis) {
       res.status(404).json({
@@ -371,5 +379,7 @@ export async function handleGenerateChangePlan(req, res, next) {
     });
   } catch (err) {
     next(err);
+  } finally {
+    endSessionOperation(repositoryId);
   }
 }

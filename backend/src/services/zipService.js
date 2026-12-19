@@ -5,9 +5,11 @@ import { env } from '../config/env.js';
 import { resolveSafeEntryPath, SecurityValidationError } from '../utils/pathSecurity.js';
 import { discoverRepositoryFiles } from './fileDiscoveryService.js';
 import {
+  beginSessionOperation,
   cleanupIngestionSession,
   completeIngestionSession,
   createIngestionSession,
+  endSessionOperation,
 } from './sessionStore.js';
 
 function hasZipMagicBytes(buffer) {
@@ -35,7 +37,7 @@ function deriveSafeRepoName(originalName) {
   return sanitized || 'uploaded-repo';
 }
 
-export async function ingestZipRepository(file, limits = {}) {
+export async function ingestZipRepository(file, limits = {}, deps = {}) {
   if (!file || !Buffer.isBuffer(file.buffer)) {
     throw new SecurityValidationError('ZIP archive file is required.', 'ZIP_FILE_REQUIRED', 400);
   }
@@ -88,7 +90,17 @@ export async function ingestZipRepository(file, limits = {}) {
   const session = await createIngestionSession({
     name: deriveSafeRepoName(file.originalname),
     source: 'zip',
+    tempDirRoot: deps.tempDirRoot,
   });
+
+  const guardedSession = beginSessionOperation(session.id);
+  let guardReleased = false;
+  const releaseGuard = () => {
+    if (!guardReleased && guardedSession) {
+      guardReleased = true;
+      endSessionOperation(session.id);
+    }
+  };
 
   try {
     let actualUncompressedBytes = 0;
@@ -130,7 +142,8 @@ export async function ingestZipRepository(file, limits = {}) {
       await fs.writeFile(resolvedTarget, data);
     }
 
-    const discovery = await discoverRepositoryFiles(session.tempDir);
+    const discoverImpl = deps.discoverImpl || discoverRepositoryFiles;
+    const discovery = await discoverImpl(session.tempDir);
     completeIngestionSession(session.id, discovery);
 
     return {
@@ -144,7 +157,16 @@ export async function ingestZipRepository(file, limits = {}) {
       languages: discovery.languages,
     };
   } catch (err) {
-    await cleanupIngestionSession(session.id);
+    // Release our own guard BEFORE cleanup so deletion is not deferred as SESSION_ACTIVE
+    releaseGuard();
+    try {
+      const cleanupImpl = deps.cleanupImpl || cleanupIngestionSession;
+      await cleanupImpl(session.id);
+    } catch {
+      // Never hide or replace the original ingestion error
+    }
     throw err;
+  } finally {
+    releaseGuard();
   }
 }

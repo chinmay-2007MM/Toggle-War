@@ -3,9 +3,11 @@ import { env } from '../config/env.js';
 import { SecurityValidationError, validateGitHubUrl } from '../utils/pathSecurity.js';
 import { discoverRepositoryFiles } from './fileDiscoveryService.js';
 import {
+  beginSessionOperation,
   cleanupIngestionSession,
   completeIngestionSession,
   createIngestionSession,
+  endSessionOperation,
 } from './sessionStore.js';
 
 const MAX_REDIRECTS = 3;
@@ -101,7 +103,17 @@ export async function ingestGithubRepository(repositoryUrl, deps = {}) {
   const session = await createIngestionSession({
     name: finalValidated.repoName,
     source: 'github',
+    tempDirRoot: deps.tempDirRoot,
   });
+
+  const guardedSession = beginSessionOperation(session.id);
+  let guardReleased = false;
+  const releaseGuard = () => {
+    if (!guardReleased && guardedSession) {
+      guardReleased = true;
+      endSessionOperation(session.id);
+    }
+  };
 
   try {
     await cloneImpl(finalValidated.cloneUrl, session.tempDir, env.ingestion.gitCloneTimeoutMs);
@@ -119,7 +131,14 @@ export async function ingestGithubRepository(repositoryUrl, deps = {}) {
       languages: discovery.languages,
     };
   } catch (err) {
-    await cleanupIngestionSession(session.id);
+    // Release our own guard BEFORE cleanup so deletion is not deferred as SESSION_ACTIVE
+    releaseGuard();
+    try {
+      const cleanupImpl = deps.cleanupImpl || cleanupIngestionSession;
+      await cleanupImpl(session.id);
+    } catch {
+      // Never hide or replace the original ingestion error
+    }
 
     if (err instanceof SecurityValidationError || err.statusCode) {
       throw err;
@@ -131,5 +150,7 @@ export async function ingestGithubRepository(repositoryUrl, deps = {}) {
     cloneErr.statusCode = 502;
     cloneErr.code = 'GIT_CLONE_FAILED';
     throw cloneErr;
+  } finally {
+    releaseGuard();
   }
 }
