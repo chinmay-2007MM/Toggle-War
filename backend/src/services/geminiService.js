@@ -4,6 +4,30 @@ import { env } from '../config/env.js';
 const DEFAULT_TIMEOUT_MS = 25000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 1400;
 
+/**
+ * Returns safe, non-secret Gemini configuration metadata without making a live API call.
+ * Distinguishes between missing config and present-but-unverified config.
+ */
+export function getGeminiConfigStatus(config = env.gemini) {
+  const configured = Boolean(
+    config?.isConfigured &&
+      typeof config?.apiKey === 'string' &&
+      config.apiKey.trim()
+  );
+  const model =
+    typeof config?.model === 'string' && config.model.trim()
+      ? config.model.trim()
+      : null;
+
+  return {
+    configured,
+    provider: 'gemini',
+    model,
+    status: configured ? 'CONFIGURED_UNVERIFIED' : 'NOT_CONFIGURED',
+    verified: false,
+  };
+}
+
 export class GeminiServiceError extends Error {
   constructor(message, code = 'GEMINI_ERROR', statusCode = 502) {
     super(message);

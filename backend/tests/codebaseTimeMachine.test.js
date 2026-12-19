@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import AdmZip from 'adm-zip';
 import { createApp } from '../src/app.js';
+import { env } from '../src/config/env.js';
 import { cleanupIngestionSession } from '../src/services/sessionStore.js';
 
 async function ingestAndAnalyze(port, files) {
@@ -148,13 +149,25 @@ app.use('/api/auth', authRoutes);
     assert.equal(getRes.status, 200);
 
     // 4. AI planning endpoint gracefully reports unconfigured AI + deterministic plan
-    const planRes = await fetch(
-      `http://127.0.0.1:${port}/api/repos/${repoId}/impact-analyses/${impact.analysisId}/plan`,
-      { method: 'POST' }
-    );
+    // Temporarily disable Gemini config so no live external API call is made during tests.
+    const origGeminiKey = env.gemini.apiKey;
+    const origGeminiConfigured = env.gemini.isConfigured;
+    env.gemini.apiKey = '';
+    env.gemini.isConfigured = false;
+    let planRes;
+    try {
+      planRes = await fetch(
+        `http://127.0.0.1:${port}/api/repos/${repoId}/impact-analyses/${impact.analysisId}/plan`,
+        { method: 'POST' }
+      );
+    } finally {
+      env.gemini.apiKey = origGeminiKey;
+      env.gemini.isConfigured = origGeminiConfigured;
+    }
     assert.equal(planRes.status, 200);
     const planBody = await planRes.json();
     assert.equal(planBody.plan.aiAvailable, false);
+    assert.equal(planBody.plan.provider, 'gemini');
     assert.ok(planBody.plan.message.includes('not configured'));
     assert.ok(planBody.plan.implementationPlan.requiredChanges.length === 1);
   } finally {
