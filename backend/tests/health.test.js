@@ -43,9 +43,14 @@ test('GET /api/health returns 200 and reports real Gemini status when configured
     assert.equal(data.integrations.llm.status, 'CONFIGURED_UNVERIFIED');
     assert.equal(data.integrations.llm.verified, false);
 
-    // Existing Flagsmith fields preserved
+    // Existing Flagsmith fields preserved with honest unverified status
     assert.equal(typeof data.integrations.flagsmith.sdkConfigured, 'boolean');
     assert.equal(typeof data.integrations.flagsmith.managementConfigured, 'boolean');
+    assert.equal(typeof data.integrations.flagsmith.configured, 'boolean');
+    assert.equal(data.integrations.flagsmith.verified, false);
+    assert.ok(
+      ['NOT_CONFIGURED', 'CONFIGURED_UNVERIFIED'].includes(data.integrations.flagsmith.status)
+    );
 
     // Never expose API key
     const serialized = JSON.stringify(data);

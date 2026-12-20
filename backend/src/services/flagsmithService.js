@@ -126,13 +126,20 @@ async function flagsmithGet(path, overrides = {}) {
   return flagsmithRequest('GET', path, null, overrides);
 }
 
-export function getFlagsmithConfigSummary() {
+export function getFlagsmithConfigSummary(config = env.flagsmith) {
+  const managementConfigured = Boolean(config?.isManagementConfigured);
+  const sdkConfigured = Boolean(config?.isSdkConfigured);
+  const configured = managementConfigured || sdkConfigured;
+
   return {
-    sdkConfigured: env.flagsmith.isSdkConfigured,
-    managementConfigured: env.flagsmith.isManagementConfigured,
-    apiUrl: env.flagsmith.apiUrl,
-    defaultProjectId: env.flagsmith.projectId || null,
-    defaultEnvironmentName: env.flagsmith.environmentName || null,
+    configured,
+    status: configured ? 'CONFIGURED_UNVERIFIED' : 'NOT_CONFIGURED',
+    verified: false,
+    sdkConfigured,
+    managementConfigured,
+    apiUrl: config?.apiUrl || null,
+    defaultProjectId: config?.projectId || null,
+    defaultEnvironmentName: config?.environmentName || null,
   };
 }
 
@@ -504,9 +511,10 @@ export async function setFeatureStateInEnvironment(
   );
   const envMeta = await getEnvironmentInternal(environmentId, overrides);
 
+  const productionEnvId = overrides.productionEnvId ?? env.flagsmith.productionEnvironmentId;
   if (
     String(envMeta.name || '').trim().toLowerCase() === 'production' ||
-    String(envMeta.id) === '120777'
+    Number(envMeta.id) === Number(productionEnvId)
   ) {
     throw new FlagsmithApiError(
       'Production environment modifications are strictly forbidden.',

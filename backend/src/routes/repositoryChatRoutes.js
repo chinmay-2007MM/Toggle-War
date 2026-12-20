@@ -1,8 +1,14 @@
 import { Router } from 'express';
 import { handleRepositoryChat } from '../controllers/repositoryChatController.js';
 
-const router = Router();
+export function createRepositoryChatRouter(options = {}) {
+  const router = Router();
+  const limiters = options.limiters || {};
+  const aiLimiter = limiters.aiAndAnalysis || ((_req, _res, next) => next());
 
-router.post('/:repositoryId/chat', handleRepositoryChat);
+  router.post('/:repositoryId/chat', aiLimiter, handleRepositoryChat);
 
-export default router;
+  return router;
+}
+
+export default createRepositoryChatRouter();

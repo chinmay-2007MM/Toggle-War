@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { env } from '../config/env.js';
 import {
   ApprovalSecurityError,
   consumeApproval,
@@ -19,10 +20,6 @@ const ALLOWED_OPERATIONS = new Set([
   'DISABLE_FEATURE',
 ]);
 
-const DEFAULT_ALLOWED_PROJECT_ID = 56459;
-const DEFAULT_ALLOWED_DEV_ENV_ID = 120776;
-const PRODUCTION_ENV_ID = 120777;
-
 export class ReleaseExecutionError extends Error {
   constructor(message, code = 'RELEASE_EXECUTION_ERROR', statusCode = 400, execution = null) {
     super(message);
@@ -34,8 +31,9 @@ export class ReleaseExecutionError extends Error {
 }
 
 function assertDevelopmentOnlyTarget(proposal, deps = {}) {
+  const productionEnvId = deps.productionEnvId ?? env.flagsmith.productionEnvironmentId;
   const envName = String(proposal.environmentName || '').trim().toLowerCase();
-  if (envName === 'production' || Number(proposal.environmentId) === PRODUCTION_ENV_ID) {
+  if (envName === 'production' || Number(proposal.environmentId) === Number(productionEnvId)) {
     throw new ReleaseExecutionError(
       'Production environment writes are strictly forbidden.',
       'REJECTED_PRODUCTION_ENVIRONMENT',
@@ -43,8 +41,8 @@ function assertDevelopmentOnlyTarget(proposal, deps = {}) {
     );
   }
 
-  const allowedProjectId = deps.allowedProjectId ?? DEFAULT_ALLOWED_PROJECT_ID;
-  const allowedDevEnvId = deps.allowedDevEnvId ?? DEFAULT_ALLOWED_DEV_ENV_ID;
+  const allowedProjectId = deps.allowedProjectId ?? env.flagsmith.allowedProjectId;
+  const allowedDevEnvId = deps.allowedDevEnvId ?? env.flagsmith.devEnvironmentId;
 
   if (Number(proposal.projectId) !== Number(allowedProjectId)) {
     throw new ReleaseExecutionError(

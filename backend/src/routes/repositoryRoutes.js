@@ -19,6 +19,10 @@ import {
 export function createRepositoryRouter(options = {}) {
   const router = Router();
   const maxZipSizeBytes = options.maxZipSizeBytes ?? env.ingestion.maxZipSizeBytes;
+  const limiters = options.limiters || {};
+  const generalLimiter = limiters.general || ((_req, _res, next) => next());
+  const ingestionLimiter = limiters.ingestion || ((_req, _res, next) => next());
+  const aiLimiter = limiters.aiAndAnalysis || ((_req, _res, next) => next());
 
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -28,18 +32,18 @@ export function createRepositoryRouter(options = {}) {
     },
   });
 
-  router.post('/ingest/github', handleGithubIngest);
-  router.post('/ingest/zip', upload.single('file'), handleZipIngest);
-  router.post('/:repositoryId/analyze', handleAnalyzeRepository);
-  router.get('/:repositoryId/graph', handleGetRepositoryGraph);
-  router.get('/:repositoryId/analysis', handleGetRepositoryAnalysis);
-  router.post('/:repositoryId/trace', handleTraceRepository);
-  router.get('/:repositoryId/traces', handleListTraces);
-  router.get('/:repositoryId/traces/:traceId', handleGetTraceById);
-  router.post('/:repositoryId/impact-analysis', handleImpactAnalysis);
-  router.get('/:repositoryId/impact-analyses', handleListImpactAnalyses);
-  router.get('/:repositoryId/impact-analyses/:analysisId', handleGetImpactAnalysisById);
-  router.post('/:repositoryId/impact-analyses/:analysisId/plan', handleGenerateChangePlan);
+  router.post('/ingest/github', ingestionLimiter, handleGithubIngest);
+  router.post('/ingest/zip', ingestionLimiter, upload.single('file'), handleZipIngest);
+  router.post('/:repositoryId/analyze', aiLimiter, handleAnalyzeRepository);
+  router.get('/:repositoryId/graph', generalLimiter, handleGetRepositoryGraph);
+  router.get('/:repositoryId/analysis', generalLimiter, handleGetRepositoryAnalysis);
+  router.post('/:repositoryId/trace', aiLimiter, handleTraceRepository);
+  router.get('/:repositoryId/traces', generalLimiter, handleListTraces);
+  router.get('/:repositoryId/traces/:traceId', generalLimiter, handleGetTraceById);
+  router.post('/:repositoryId/impact-analysis', aiLimiter, handleImpactAnalysis);
+  router.get('/:repositoryId/impact-analyses', generalLimiter, handleListImpactAnalyses);
+  router.get('/:repositoryId/impact-analyses/:analysisId', generalLimiter, handleGetImpactAnalysisById);
+  router.post('/:repositoryId/impact-analyses/:analysisId/plan', aiLimiter, handleGenerateChangePlan);
 
   return router;
 }

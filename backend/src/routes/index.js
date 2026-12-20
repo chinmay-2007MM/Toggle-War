@@ -1,16 +1,24 @@
 import { Router } from 'express';
 import healthRoutes from './health.routes.js';
-import repositoryRoutes from './repositoryRoutes.js';
+import { createRepositoryRouter } from './repositoryRoutes.js';
 import flagsmithRoutes from './flagsmithRoutes.js';
-import featureReleaseRoutes from './featureReleaseRoutes.js';
-import repositoryChatRoutes from './repositoryChatRoutes.js';
+import { createFeatureReleaseRouter } from './featureReleaseRoutes.js';
+import { createRepositoryChatRouter } from './repositoryChatRoutes.js';
+import { createApiRateLimiters } from '../middleware/rateLimit.js';
 
-const router = Router();
+export function createApiRouter(options = {}) {
+  const router = Router();
+  const limiters = options.rateLimiters || createApiRateLimiters();
 
-router.use('/health', healthRoutes);
-router.use('/repos', repositoryRoutes);
-router.use('/repos', featureReleaseRoutes);
-router.use('/repos', repositoryChatRoutes);
-router.use('/flagsmith', flagsmithRoutes);
+  // Health endpoint is intentionally exempt from rate limiting
+  router.use('/health', healthRoutes);
 
-export default router;
+  router.use('/repos', createRepositoryRouter({ limiters }));
+  router.use('/repos', createFeatureReleaseRouter({ limiters }));
+  router.use('/repos', createRepositoryChatRouter({ limiters }));
+  router.use('/flagsmith', limiters.general, flagsmithRoutes);
+
+  return router;
+}
+
+export default createApiRouter();

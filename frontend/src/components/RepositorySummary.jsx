@@ -37,6 +37,7 @@ export default function RepositorySummary({
     ([, a], [, b]) => b - a
   );
   const totalSupported = repository.supportedFiles || 0;
+  const profile = analysis?.profile || null;
 
   return (
     <section
@@ -171,6 +172,165 @@ export default function RepositorySummary({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Repository Profile */}
+        {profile && (
+          <div className="mt-6 rounded-2xl border border-white/[0.07] bg-black/30 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold tracking-wide text-white uppercase">
+                Repository Profile
+              </h3>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                {profile.primaryLanguage && (
+                  <span className="rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 text-cyan-200 uppercase">
+                    Detected: {profile.primaryLanguage}
+                  </span>
+                )}
+                {profile.workspace?.isMonorepo && (
+                  <span className="rounded-full border border-[#B8F227]/35 bg-[#B8F227]/10 px-2.5 py-0.5 text-[#B8F227] uppercase">
+                    Monorepo ({profile.workspace.type || 'workspace'})
+                  </span>
+                )}
+                {profile.packageManagers?.length > 0 && (
+                  <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-zinc-300 uppercase">
+                    {profile.packageManagers.join(', ')}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {(profile.description || profile.readme?.summary) && (
+              <div className="mt-4 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5 text-xs text-zinc-300">
+                <div className="mb-1 font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                  Documented Purpose ({profile.description ? 'package.json' : profile.readme?.path})
+                </div>
+                <p className="leading-relaxed">
+                  {profile.description || profile.readme?.summary}
+                </p>
+              </div>
+            )}
+
+            <div className="mt-4 grid gap-4 md:grid-cols-2">
+              {/* Frameworks & Tooling */}
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                  Detected Frameworks & Tooling
+                </div>
+                <div className="mt-2.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                  {profile.frameworks?.map((fw) => (
+                    <span
+                      key={fw.name}
+                      className="rounded-md border border-[#B8F227]/30 bg-[#B8F227]/10 px-2 py-0.5 text-[#B8F227]"
+                    >
+                      {fw.name}
+                    </span>
+                  ))}
+                  {profile.tooling?.slice(0, 8).map((tl) => (
+                    <span
+                      key={tl.name}
+                      className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-zinc-300"
+                    >
+                      {tl.name}
+                    </span>
+                  ))}
+                  {(!profile.frameworks?.length && !profile.tooling?.length) && (
+                    <span className="text-zinc-500">None detected from manifests</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Entry Points */}
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                  Entry Points ({profile.entryPoints?.length || 0})
+                </div>
+                {profile.entryPoints?.length > 0 ? (
+                  <ul className="mt-2.5 space-y-1.5 font-mono text-[11px]">
+                    {profile.entryPoints.slice(0, 6).map((ep) => (
+                      <li key={ep.path} className="flex items-center justify-between gap-2">
+                        <span className="truncate text-zinc-200">{ep.path}</span>
+                        <span className="shrink-0 rounded border border-white/10 bg-black/40 px-1.5 py-0.5 text-[10px] text-zinc-400 uppercase">
+                          {ep.confidence}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-2.5 font-mono text-[11px] text-zinc-500">
+                    No entry points detected.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Scripts & Workspace Packages */}
+            <div className="mt-4 grid gap-4 md:grid-cols-2">
+              {profile.scripts?.length > 0 && (
+                <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                  <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                    Available Scripts ({profile.scripts.length})
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {profile.scripts.slice(0, 10).map((s, idx) => (
+                      <span
+                        key={`${s.manifestPath}:${s.name}:${idx}`}
+                        className="rounded border border-white/10 bg-black/40 px-2 py-0.5 text-zinc-300"
+                        title={s.command}
+                      >
+                        {s.packageDir !== '.' ? `${s.packageDir}: ` : ''}
+                        {s.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(profile.applications?.length > 0 || profile.packages?.length > 0) && (
+                <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                  <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                    Applications & Packages (
+                    {(profile.applications?.length || 0) + (profile.packages?.length || 0)})
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {[...(profile.applications || []), ...(profile.packages || [])]
+                      .slice(0, 8)
+                      .map((pkg) => (
+                        <span
+                          key={pkg.manifestPath}
+                          className="rounded border border-cyan-400/20 bg-cyan-500/[0.06] px-2 py-0.5 text-cyan-100"
+                        >
+                          {pkg.path}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {Array.isArray(profile.warnings) && profile.warnings.length > 0 && (
+              <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3.5 font-mono text-[11px] text-amber-200">
+                <div className="text-[10px] font-semibold tracking-wider text-amber-300 uppercase">
+                  Profile Warnings ({profile.warnings.length})
+                </div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-amber-100/90">
+                  {profile.warnings
+                    .filter((w) => typeof w === 'string' && w.trim())
+                    .slice(0, 6)
+                    .map((w, idx) => (
+                      <li key={idx} className="break-words">
+                        {w}
+                      </li>
+                    ))}
+                </ul>
+                {profile.warnings.length > 6 && (
+                  <p className="mt-1 text-[10px] text-amber-300/80">
+                    +{profile.warnings.length - 6} more warning(s)
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 

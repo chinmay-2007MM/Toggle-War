@@ -4,6 +4,7 @@ import {
   startSessionCleanupService,
   stopSessionCleanupService,
 } from './services/sessionCleanupService.js';
+import { createGracefulShutdown } from './utils/gracefulShutdown.js';
 
 const app = createApp();
 
@@ -12,12 +13,15 @@ const server = app.listen(env.port, () => {
   console.log(`RepoMind AI backend listening on http://localhost:${env.port}`);
 });
 
-function handleShutdown() {
-  stopSessionCleanupService();
-  server.close(() => {
-    process.exit(0);
-  });
-}
+const shutdown = createGracefulShutdown({
+  server,
+  stopCleanup: stopSessionCleanupService,
+  timeoutMs: env.shutdownTimeoutMs,
+});
 
-process.once('SIGTERM', handleShutdown);
-process.once('SIGINT', handleShutdown);
+process.on('SIGTERM', () => {
+  shutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  shutdown('SIGINT');
+});

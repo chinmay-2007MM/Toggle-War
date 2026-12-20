@@ -3,9 +3,9 @@ import cors from 'cors';
 import helmet from 'helmet';
 import multer from 'multer';
 import { env } from './config/env.js';
-import apiRoutes from './routes/index.js';
+import apiRoutes, { createApiRouter } from './routes/index.js';
 
-export function createApp() {
+export function createApp(options = {}) {
   const app = express();
 
   app.use(helmet());
@@ -17,7 +17,8 @@ export function createApp() {
   );
   app.use(express.json({ limit: '1mb' }));
 
-  app.use('/api', apiRoutes);
+  const router = options.rateLimiters ? createApiRouter(options) : createApiRouter();
+  app.use('/api', router);
 
   app.use((req, res) => {
     res.status(404).json({

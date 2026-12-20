@@ -64,6 +64,7 @@ export async function createIngestionSession({ name, source, tempDirRoot, nowMs 
     cleaningUp: false,
     discovery: null,
     analysis: null,
+    profile: null,
     graph: null,
     parsedFiles: null,
     traces: new Map(),
@@ -90,7 +91,7 @@ export function completeIngestionSession(id, discovery) {
 
 export function saveAnalysisToSession(
   id,
-  { summary, failedFiles, unresolvedDependencies, parsedFiles, graph }
+  { summary, failedFiles, unresolvedDependencies, parsedFiles, graph, profile }
 ) {
   const session = sessions.get(id);
   if (!session || session.cleaningUp) {
@@ -100,8 +101,10 @@ export function saveAnalysisToSession(
     ...summary,
     failedFileDetails: failedFiles,
     unresolvedDependencies,
+    profile: profile || null,
     analyzedAt: new Date().toISOString(),
   };
+  session.profile = profile || null;
   session.graph = graph;
   session.parsedFiles = parsedFiles || [];
   touchSession(session);

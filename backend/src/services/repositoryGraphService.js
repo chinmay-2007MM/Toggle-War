@@ -3,6 +3,7 @@ import path from 'node:path';
 import { parseSourceContent } from './astParserService.js';
 import { resolveImportTarget } from './dependencyResolverService.js';
 import { extractRoutesFromParsedFile } from './routeAnalysisService.js';
+import { buildRepositoryProfile } from './repositoryProfileService.js';
 
 const JS_TS_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
 
@@ -373,6 +374,18 @@ export async function analyzeRepositorySession(session) {
   const nodes = Array.from(nodesMap.values());
   const edges = Array.from(edgesMap.values());
 
+  const graph = {
+    nodes,
+    edges,
+  };
+
+  let profile = null;
+  try {
+    profile = await buildRepositoryProfile(session, { parsedFiles, graph });
+  } catch {
+    profile = null;
+  }
+
   const summary = {
     repositoryId: session.id,
     totalFiles: session.discovery?.totalFiles || discoveredFiles.length,
@@ -385,6 +398,7 @@ export async function analyzeRepositorySession(session) {
     dependencies: totalDependencies,
     nodes: nodes.length,
     edges: edges.length,
+    profile,
   };
 
   return {
@@ -392,9 +406,7 @@ export async function analyzeRepositorySession(session) {
     failedFiles,
     unresolvedDependencies,
     parsedFiles,
-    graph: {
-      nodes,
-      edges,
-    },
+    profile,
+    graph,
   };
 }
