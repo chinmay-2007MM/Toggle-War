@@ -105,7 +105,17 @@ export function completeIngestionSession(id, discovery) {
 
 export function saveAnalysisToSession(
   id,
-  { summary, failedFiles, unresolvedDependencies, parsedFiles, graph, profile, resolutionContext }
+  {
+    summary,
+    failedFiles,
+    unresolvedDependencies,
+    parsedFiles,
+    architectureSignals,
+    crossLanguageLinks,
+    graph,
+    profile,
+    resolutionContext,
+  }
 ) {
   const session = sessions.get(id);
   if (!session || session.cleaningUp) {
@@ -120,6 +130,8 @@ export function saveAnalysisToSession(
   };
   session.profile = profile || null;
   session.resolutionContext = resolutionContext || null;
+  session.architectureSignals = Array.isArray(architectureSignals) ? architectureSignals : [];
+  session.crossLanguageLinks = crossLanguageLinks || { links: [], unresolvedOperations: [], capabilities: {} };
   session.graph = graph;
   session.parsedFiles = parsedFiles || [];
   touchSession(session);

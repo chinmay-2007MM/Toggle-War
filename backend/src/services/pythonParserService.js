@@ -386,7 +386,7 @@ export function resolvePythonImportTarget(sourceRelativePath, specifier, discove
     return { resolutionStatus: 'unresolved', targetPath: null, packageName: null };
   }
 
-  // Absolute dotted import (try repo root and common backend/ prefix like OWASP/Nest)
+  // Absolute dotted import (try repo root and common source roots)
   const asPath = trimmed.replace(/\./g, '/');
   for (const prefix of ['', 'backend/', 'src/', 'app/', 'server/']) {
     const resolved = tryPaths(`${prefix}${asPath}`);

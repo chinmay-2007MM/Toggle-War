@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { classifyQuestion } from './questionClassifier.js';
 
 const MAX_EXCERPT_FILES = 5;
 const MAX_LINES_PER_EXCERPT = 75;
@@ -257,7 +258,9 @@ async function readSafeSourceExcerpt(session, relativePath, focusLineRanges = []
  */
 export async function retrieveRepositoryContext(session, question, options = {}) {
   const tokens = tokenizeQuestion(question);
-  const broadArchitecture = isArchitecturalQuery(tokens, question);
+  const questionIntent = classifyQuestion(question);
+  const broadArchitecture =
+    isArchitecturalQuery(tokens, question) || questionIntent.isGeneralOverview;
   const hintPaths = Array.isArray(options.hintPaths)
     ? options.hintPaths.filter((p) => typeof p === 'string' && !isExcludedContextPath(p))
     : [];
@@ -541,8 +544,63 @@ export async function retrieveRepositoryContext(session, question, options = {})
     }
   }
 
-  const isTestQuery = /\b(test|tests|spec|fuzz|pytest|jest|playwright)\b/i.test(String(question || ''));
-  const isTestPath = (relPath) => /(^|\/)(tests?|__tests__|fuzz|e2e)(\/|$)|\.(test|spec)\.[jt]sx?$/i.test(relPath);
+  const isTestQuery = questionIntent.isTestQuery;
+  const isTestPath = (relPath) =>
+    /(^|\/)(tests?|__tests__|fuzz|e2e)(\/|$)|\.(test|spec)\.[jt]sx?$/i.test(relPath);
+
+  // Score files using framework-independent normalized architecture signals from adapters
+  const allSignals = Array.isArray(session?.architectureSignals)
+    ? session.architectureSignals
+    : [];
+  const preferredRolesSet = new Set(questionIntent.preferredRoles || []);
+  const matchedSignals = [];
+
+  for (const sig of allSignals) {
+    if (!sig?.relativePath || isExcludedContextPath(sig.relativePath)) continue;
+    const roleMatches = preferredRolesSet.has(sig.role);
+    const lexicalSig = scoreText(`${sig.label} ${sig.evidence}`, tokens);
+    if (!roleMatches && lexicalSig === 0) continue;
+    if (!isTestQuery && isTestPath(sig.relativePath)) continue;
+
+    matchedSignals.push({
+      ...sig,
+      _score: (roleMatches ? 35 : 0) + lexicalSig,
+    });
+    const boost = (roleMatches ? 32 : 0) + Math.min(18, lexicalSig * 2);
+    fileScoreMap.set(sig.relativePath, (fileScoreMap.get(sig.relativePath) || 0) + boost);
+    recordFileReason(sig.relativePath, `architecture_signal:${sig.adapter}:${sig.role}`);
+    if (sig.line) {
+      if (!focusLinesByFile.has(sig.relativePath)) {
+        focusLinesByFile.set(sig.relativePath, []);
+      }
+      focusLinesByFile.get(sig.relativePath).push({ startLine: sig.line, endLine: sig.line });
+    }
+  }
+
+  matchedSignals.sort((a, b) => b._score - a._score);
+  const selectedSignals = matchedSignals.slice(0, 18).map(({ _score, ...rest }) => rest);
+
+  // Also boost endpoints of cross-language links for GraphQL / flow questions
+  const crossLinks = session?.crossLanguageLinks?.links || [];
+  const relevantCrossLinks = (
+    questionIntent.categories.includes('graphql') ||
+    questionIntent.categories.includes('frontend_backend_flow')
+      ? crossLinks
+      : crossLinks.filter(
+          (l) => scoreText(`${l.operationName} ${l.rootField} ${l.targetField}`, tokens) > 0
+        )
+  ).slice(0, 10);
+
+  for (const link of relevantCrossLinks) {
+    if (link.sourcePath && !isExcludedContextPath(link.sourcePath)) {
+      fileScoreMap.set(link.sourcePath, (fileScoreMap.get(link.sourcePath) || 0) + 26);
+      recordFileReason(link.sourcePath, `cross_language:${link.provenance}`);
+    }
+    if (link.targetPath && !isExcludedContextPath(link.targetPath)) {
+      fileScoreMap.set(link.targetPath, (fileScoreMap.get(link.targetPath) || 0) + 26);
+      recordFileReason(link.targetPath, `cross_language:${link.provenance}`);
+    }
+  }
 
   for (const parsed of parsedFiles) {
     if (isExcludedContextPath(parsed.relativePath)) continue;
@@ -554,21 +612,6 @@ export async function retrieveRepositoryContext(session, question, options = {})
     ].join(' ');
     let s = scoreText(parsed.relativePath, tokens) * 2 + scoreText(symbolNames, tokens);
 
-    // Boost key configuration/schema/router/client files when asking about them
-    const lowerPath = parsed.relativePath.toLowerCase();
-    const qLower = String(question || '').toLowerCase();
-    if (/django.*app|registered|installed_apps/.test(qLower) && /\/settings\/(base|common|__init__)\.py$/.test(lowerPath)) {
-      s += 45;
-    }
-    if (/graphql.*schema|schema.*defined/.test(qLower) && /(settings\/graphql\.py|\/schema\.py|graphql\/schema)/.test(lowerPath)) {
-      s += 45;
-    }
-    if (/api.*route|routes?\s+config|connected.*handler/.test(qLower) && /(settings\/urls\.py|\/urls\.py|\/rest\/v\d+\/__init__\.py)/.test(lowerPath)) {
-      s += 40;
-    }
-    if (/frontend.*communicat|communicate.*backend/.test(qLower) && /(apolloclient|fetchcsrf|graphql-codegen|api\/client)/.test(lowerPath)) {
-      s += 40;
-    }
     if (!isTestQuery && isTestPath(parsed.relativePath) && s > 0) {
       s = Math.max(1, Math.floor(s * 0.25));
     }
@@ -576,6 +619,15 @@ export async function retrieveRepositoryContext(session, question, options = {})
     if (s > 0 || (broadArchitecture && fileScoreMap.size < MAX_EXCERPT_FILES)) {
       fileScoreMap.set(parsed.relativePath, (fileScoreMap.get(parsed.relativePath) || 0) + s);
       if (s > 0) recordFileReason(parsed.relativePath, 'lexical_match');
+    }
+  }
+
+  // Apply test-file penalty uniformly after all boosts (unless user asked about tests)
+  if (!isTestQuery) {
+    for (const [relPath, score] of fileScoreMap.entries()) {
+      if (isTestPath(relPath) && score > 0) {
+        fileScoreMap.set(relPath, Math.max(1, Math.floor(score * 0.2)));
+      }
     }
   }
 
@@ -618,10 +670,21 @@ export async function retrieveRepositoryContext(session, question, options = {})
     }
     for (const docPath of priorityDocs) {
       if (!candidateFilePaths.includes(docPath) && candidateFilePaths.length < MAX_EXCERPT_FILES) {
-        candidateFilePaths.unshift(docPath);
+        const isReadme = /^readme(\.[a-z0-9]+)?$/i.test(path.posix.basename(docPath));
+        if (questionIntent.isGeneralOverview && isReadme) {
+          candidateFilePaths.unshift(docPath);
+        } else if (candidateFilePaths.length === 0) {
+          candidateFilePaths.push(docPath);
+        } else {
+          candidateFilePaths.push(docPath);
+        }
         recordFileReason(docPath, 'repository_profile');
-      } else if (candidateFilePaths.length >= MAX_EXCERPT_FILES && !candidateFilePaths.includes(docPath)) {
-        // Ensure README or root manifest gets included for general questions
+      } else if (
+        questionIntent.isGeneralOverview &&
+        candidateFilePaths.length >= MAX_EXCERPT_FILES &&
+        !candidateFilePaths.includes(docPath)
+      ) {
+        // Ensure README gets included for general overview questions
         if (/^readme\.md$/i.test(path.posix.basename(docPath))) {
           candidateFilePaths[candidateFilePaths.length - 1] = docPath;
           recordFileReason(docPath, 'repository_profile');
@@ -712,6 +775,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
       files: safeDiscoveredPaths,
     },
     tokens,
+    questionIntent,
+    architectureSignals: selectedSignals,
+    crossLanguageLinks: relevantCrossLinks,
+    unresolvedCrossLanguageOps: (session?.crossLanguageLinks?.unresolvedOperations || []).slice(0, 8),
     matchedNodes: selectedNodes,
     matchedEdges: selectedEdges,
     matchingTraces,

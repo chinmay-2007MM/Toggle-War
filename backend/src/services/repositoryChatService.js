@@ -66,6 +66,10 @@ function buildCompactPrompt(context, question, recentHistory = []) {
       profile: context.repository.profile || null,
       sampleFiles: context.repository.files.slice(0, 35),
     },
+    questionIntent: context.questionIntent || null,
+    architectureSignals: (context.architectureSignals || []).slice(0, 14),
+    crossLanguageLinks: (context.crossLanguageLinks || []).slice(0, 8),
+    unresolvedCrossLanguageOps: (context.unresolvedCrossLanguageOps || []).slice(0, 5),
     matchedGraphNodes: context.matchedNodes,
     matchedGraphEdges: context.matchedEdges,
     existingDataFlowTraces: context.matchingTraces,
@@ -96,6 +100,17 @@ function buildAllowedEvidenceLookup(context) {
     if (node.relativePath && !isExcludedContextPath(node.relativePath)) {
       allowedFiles.add(node.relativePath);
     }
+  }
+
+  for (const sig of context.architectureSignals || []) {
+    if (sig.relativePath && !isExcludedContextPath(sig.relativePath)) {
+      allowedFiles.add(sig.relativePath);
+    }
+  }
+
+  for (const link of context.crossLanguageLinks || []) {
+    if (link.sourcePath && !isExcludedContextPath(link.sourcePath)) allowedFiles.add(link.sourcePath);
+    if (link.targetPath && !isExcludedContextPath(link.targetPath)) allowedFiles.add(link.targetPath);
   }
 
   for (const excerpt of context.sourceExcerpts || []) {
@@ -362,6 +377,8 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
     context.sourceExcerpts.length > 0 ||
     context.matchingTraces.length > 0 ||
     context.matchingImpacts.length > 0 ||
+    (context.architectureSignals?.length || 0) > 0 ||
+    (context.crossLanguageLinks?.length || 0) > 0 ||
     hasProfileEvidence;
 
   if (!hasAnyEvidence) {

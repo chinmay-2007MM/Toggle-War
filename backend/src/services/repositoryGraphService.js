@@ -11,6 +11,10 @@ import {
   parsePythonSourceContent,
   resolvePythonImportTarget,
 } from './pythonParserService.js';
+import {
+  buildCrossLanguageLinks,
+  extractFileArchitectureSignals,
+} from './architectureAdapters.js';
 
 const JS_TS_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
 const PYTHON_EXTENSIONS = new Set(['.py', '.pyi']);
@@ -48,6 +52,7 @@ export async function analyzeRepositorySession(session, options = {}) {
   const unresolvedDependencies = [];
   const failedFiles = [];
   const parsedFiles = [];
+  const architectureSignals = [];
 
   const addNode = (node) => {
     if (!nodesMap.has(node.id)) {
@@ -130,6 +135,11 @@ export async function analyzeRepositorySession(session, options = {}) {
     if (isPython) pythonAnalyzedCount += 1;
     else jsTsAnalyzedCount += 1;
     parsedFiles.push(parsed);
+
+    const fileSignals = extractFileArchitectureSignals(fileInfo, content, parsed);
+    if (fileSignals.length > 0) {
+      architectureSignals.push(...fileSignals);
+    }
 
     if ((idx + 1) % YIELD_BATCH_SIZE === 0) {
       reportProgress('parsing', idx + 1);
@@ -514,6 +524,28 @@ export async function analyzeRepositorySession(session, options = {}) {
     }
   }
 
+  // Build evidence-backed cross-language links (e.g., GraphQL operation -> backend resolver)
+  const crossLanguage = buildCrossLanguageLinks(architectureSignals);
+  for (const link of crossLanguage.links) {
+    const srcFileId = `file:${link.sourcePath}`;
+    const tgtFileId = `file:${link.targetPath}`;
+    if (!nodesMap.has(srcFileId) || !nodesMap.has(tgtFileId)) continue;
+    addEdge({
+      id: `edge:CROSS_LANGUAGE_CALLS:${srcFileId}->${tgtFileId}:${link.rootField}:${link.sourceLine}`,
+      source: srcFileId,
+      target: tgtFileId,
+      type: 'CROSS_LANGUAGE_CALLS',
+      sourcePath: link.sourcePath,
+      line: link.sourceLine,
+      evidence: `${link.operationType} ${link.operationName} (${link.rootField}) -> ${link.targetField}`,
+      resolutionEvidence: link.provenance,
+      resolutionStatus: link.resolutionStatus,
+      targetPath: link.targetPath,
+      targetLine: link.targetLine,
+      missingLinks: link.missingLinks,
+    });
+  }
+
   const nodes = Array.from(nodesMap.values());
   const edges = Array.from(edgesMap.values());
 
@@ -541,6 +573,9 @@ export async function analyzeRepositorySession(session, options = {}) {
     dependencies: totalDependencies,
     nodes: nodes.length,
     edges: edges.length,
+    architectureSignalCount: architectureSignals.length,
+    crossLanguageEdgesCount: crossLanguage.links.length,
+    crossLanguageCapabilities: crossLanguage.capabilities,
     profile,
   };
 
@@ -551,6 +586,8 @@ export async function analyzeRepositorySession(session, options = {}) {
     failedFiles,
     unresolvedDependencies,
     parsedFiles,
+    architectureSignals,
+    crossLanguageLinks: crossLanguage,
     profile,
     resolutionContext,
     graph,

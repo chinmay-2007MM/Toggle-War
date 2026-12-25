@@ -3,6 +3,26 @@ import { env } from '../config/env.js';
 
 const DEFAULT_TIMEOUT_MS = 25000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 1400;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_BASE_BACKOFF_MS = 600;
+const RETRYABLE_CODES = new Set([
+  'GEMINI_RATE_LIMIT',
+  'GEMINI_UNAVAILABLE',
+  'GEMINI_NETWORK_ERROR',
+]);
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableGeminiError(mappedErr, rawErr) {
+  const status = Number(rawErr?.status || rawErr?.statusCode || 0);
+  if (status === 404) return false; // Missing model is not transient
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return RETRYABLE_CODES.has(mappedErr?.code);
+}
 
 /**
  * Returns safe, non-secret Gemini configuration metadata without making a live API call.
@@ -140,6 +160,15 @@ export async function generateGeminiText(
 ) {
   const apiKey = deps.apiKey !== undefined ? deps.apiKey : env.gemini.apiKey;
   const model = deps.model !== undefined ? deps.model : env.gemini.model;
+  const maxRetries =
+    typeof deps.maxRetries === 'number' && deps.maxRetries >= 0
+      ? Math.min(3, Math.floor(deps.maxRetries))
+      : DEFAULT_MAX_RETRIES;
+  const baseBackoffMs =
+    typeof deps.baseBackoffMs === 'number' && deps.baseBackoffMs >= 0
+      ? deps.baseBackoffMs
+      : DEFAULT_BASE_BACKOFF_MS;
+  const sleepFn = typeof deps.sleepFn === 'function' ? deps.sleepFn : defaultSleep;
 
   if (!apiKey || typeof apiKey !== 'string' || !apiKey.trim()) {
     throw new GeminiServiceError(
@@ -157,20 +186,34 @@ export async function generateGeminiText(
     );
   }
 
-  let timeoutHandle = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timeoutHandle = setTimeout(() => {
-      const timeoutErr = new Error('Gemini request timed out');
-      timeoutErr.code = 'GEMINI_TIMEOUT';
-      reject(timeoutErr);
-    }, timeoutMs);
-  });
+  const runSingleAttempt = async () => {
+    let timeoutHandle = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        const timeoutErr = new Error('Gemini request timed out');
+        timeoutErr.code = 'GEMINI_TIMEOUT';
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
 
-  try {
-    const runGeneration = async () => {
-      if (typeof deps.generateContent === 'function') {
-        return deps.generateContent({
-          model,
+    try {
+      const runGeneration = async () => {
+        if (typeof deps.generateContent === 'function') {
+          return deps.generateContent({
+            model,
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              temperature,
+              maxOutputTokens,
+              responseMimeType,
+            },
+          });
+        }
+
+        const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+        return ai.models.generateContent({
+          model: model.trim(),
           contents: userPrompt,
           config: {
             systemInstruction,
@@ -179,40 +222,45 @@ export async function generateGeminiText(
             responseMimeType,
           },
         });
+      };
+
+      return await Promise.race([runGeneration(), timeoutPromise]);
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
       }
+    }
+  };
 
-      const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
-      return ai.models.generateContent({
+  let lastMappedError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const response = await runSingleAttempt();
+      const text = typeof response?.text === 'string' ? response.text : '';
+      return {
+        text,
         model: model.trim(),
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature,
-          maxOutputTokens,
-          responseMimeType,
-        },
-      });
-    };
-
-    const response = await Promise.race([runGeneration(), timeoutPromise]);
-    const text = typeof response?.text === 'string' ? response.text : '';
-
-    return {
-      text,
-      model: model.trim(),
-      usage: response?.usageMetadata
-        ? {
-            promptTokens: response.usageMetadata.promptTokenCount ?? null,
-            outputTokens: response.usageMetadata.candidatesTokenCount ?? null,
-            totalTokens: response.usageMetadata.totalTokenCount ?? null,
-          }
-        : null,
-    };
-  } catch (err) {
-    throw mapProviderError(err, apiKey);
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
+        attempts: attempt + 1,
+        usage: response?.usageMetadata
+          ? {
+              promptTokens: response.usageMetadata.promptTokenCount ?? null,
+              outputTokens: response.usageMetadata.candidatesTokenCount ?? null,
+              totalTokens: response.usageMetadata.totalTokenCount ?? null,
+            }
+          : null,
+      };
+    } catch (err) {
+      const mapped = mapProviderError(err, apiKey);
+      lastMappedError = mapped;
+      const shouldRetry = attempt < maxRetries && isRetryableGeminiError(mapped, err);
+      if (!shouldRetry) {
+        throw mapped;
+      }
+      const jitter = baseBackoffMs > 0 ? Math.floor(Math.random() * 150) : 0;
+      const delayMs = baseBackoffMs * Math.pow(2, attempt) + jitter;
+      await sleepFn(delayMs);
     }
   }
+
+  throw lastMappedError || new GeminiServiceError('Gemini request failed.', 'GEMINI_REQUEST_FAILED', 502);
 }
