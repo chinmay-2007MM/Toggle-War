@@ -185,6 +185,21 @@ function isArchitecturalQuery(tokens, question = '') {
   return GENERAL_REPO_PATTERNS.some((re) => re.test(String(question || '')));
 }
 
+/**
+ * Splits camelCase, PascalCase, snake_case, kebab-case, and paths into normalized word tokens.
+ */
+function splitIdentifierTokens(text) {
+  const raw = String(text || '');
+  if (!raw) return [];
+  const camelSplit = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return camelSplit
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2);
+}
+
 function scoreText(text, tokens) {
   if (!text || tokens.length === 0) return 0;
   const lower = String(text).toLowerCase();
@@ -197,6 +212,46 @@ function scoreText(text, tokens) {
     }
   }
   return score;
+}
+
+/**
+ * Token-aware scoring for precision bug investigations.
+ * Avoids substring collisions (e.g. "post" matching "posts" or "pull_requests")
+ * while supporting camelCase, PascalCase, snake_case, kebab-case, and paths.
+ */
+function scoreTextPrecision(text, tokens) {
+  if (!text || tokens.length === 0) return 0;
+  const wordSet = new Set(splitIdentifierTokens(text));
+  const lower = String(text).toLowerCase();
+  let score = 0;
+  for (const token of tokens) {
+    const tokenParts = splitIdentifierTokens(token);
+    if (lower === token) {
+      score += 8;
+    } else if (wordSet.has(token)) {
+      score += 5;
+    } else if (
+      tokenParts.length > 1 &&
+      tokenParts.every((p) => wordSet.has(p))
+    ) {
+      score += 4;
+    } else if (token.length >= 5 && wordSet.size > 0) {
+      // Allow prefix match only for longer domain stems (e.g. "auth" -> "authentication" handled via synonyms)
+      for (const w of wordSet) {
+        if (w.length >= 5 && w.startsWith(token)) {
+          score += 2;
+          break;
+        }
+      }
+    }
+  }
+  return score;
+}
+
+function isInvestigationNoisePath(relPath) {
+  return /(^|\/)(tests?|__tests__|fuzz|e2e|fixtures?|migrations?|mocks?|__mocks__)(\/|$)|\.(test|spec)\.[jt]sx?$|_test\.py$|testutil\.[jt]sx?$/i.test(
+    String(relPath || '')
+  );
 }
 
 async function readSafeSourceExcerpt(session, relativePath, focusLineRanges = []) {
@@ -290,6 +345,17 @@ export async function retrieveRepositoryContext(session, question, options = {})
   }
 
   const hintPathSet = new Set(hintPaths);
+  const precisionMode = Boolean(options.precisionMode);
+  const excludeNoiseFiles = Boolean(options.excludeNoiseFiles);
+  const maxExcerptFiles =
+    typeof options.maxExcerptFiles === 'number' && options.maxExcerptFiles > 0
+      ? Math.min(12, Math.floor(options.maxExcerptFiles))
+      : MAX_EXCERPT_FILES;
+  const maxTotalExcerptChars =
+    typeof options.maxTotalExcerptChars === 'number' && options.maxTotalExcerptChars > 0
+      ? Math.min(28000, Math.floor(options.maxTotalExcerptChars))
+      : MAX_TOTAL_EXCERPT_CHARS;
+  const scoreFn = precisionMode ? scoreTextPrecision : scoreText;
 
   // 1. Seed scoring (lexical + explicit stack-trace/route hints)
   const seedScoreMap = new Map(); // nodeId -> { score, reasons: Set<string> }
@@ -307,10 +373,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
     if (isExcludedContextPath(node.relativePath || 'safe')) continue;
 
     let lexical =
-      scoreText(node.label, tokens) * 2 +
-      scoreText(node.relativePath, tokens) * 2 +
-      scoreText(node.metadata?.method, tokens) +
-      scoreText(node.metadata?.path, tokens);
+      scoreFn(node.label, tokens) * 2 +
+      scoreFn(node.relativePath, tokens) * 2 +
+      scoreFn(node.metadata?.method, tokens) +
+      scoreFn(node.metadata?.path, tokens);
 
     if (lexical > 0) {
       addNodeScore(node.id, lexical, 'lexical_match');
@@ -562,15 +628,27 @@ export async function retrieveRepositoryContext(session, question, options = {})
   for (const sig of allSignals) {
     if (!sig?.relativePath || isExcludedContextPath(sig.relativePath)) continue;
     const roleMatches = preferredRolesSet.has(sig.role);
-    const lexicalSig = scoreText(`${sig.label} ${sig.evidence}`, tokens);
+    const lexicalSig = scoreFn(`${sig.label} ${sig.evidence} ${sig.relativePath}`, tokens);
     if (!roleMatches && lexicalSig === 0) continue;
     if (!isTestQuery && isTestPath(sig.relativePath)) continue;
+    if (excludeNoiseFiles && !isTestQuery && !hintPathSet.has(sig.relativePath) && isInvestigationNoisePath(sig.relativePath)) {
+      continue;
+    }
 
+    const roleBoost = precisionMode
+      ? roleMatches
+        ? lexicalSig > 0
+          ? 34
+          : 6
+        : 0
+      : roleMatches
+        ? 32
+        : 0;
     matchedSignals.push({
       ...sig,
-      _score: (roleMatches ? 35 : 0) + lexicalSig,
+      _score: roleBoost + lexicalSig * 2,
     });
-    const boost = (roleMatches ? 32 : 0) + Math.min(18, lexicalSig * 2);
+    const boost = roleBoost + Math.min(24, lexicalSig * 2);
     fileScoreMap.set(sig.relativePath, (fileScoreMap.get(sig.relativePath) || 0) + boost);
     recordFileReason(sig.relativePath, `architecture_signal:${sig.adapter}:${sig.role}`);
     if (sig.line) {
@@ -584,24 +662,32 @@ export async function retrieveRepositoryContext(session, question, options = {})
   matchedSignals.sort((a, b) => b._score - a._score);
   const selectedSignals = matchedSignals.slice(0, 18).map(({ _score, ...rest }) => rest);
 
-  // Also boost endpoints of cross-language links for GraphQL / flow questions
+  // Also boost endpoints of cross-language links for GraphQL / flow / matching bug queries
   const crossLinks = session?.crossLanguageLinks?.links || [];
-  const relevantCrossLinks = (
-    questionIntent.categories.includes('graphql') ||
-    questionIntent.categories.includes('frontend_backend_flow')
-      ? crossLinks
-      : crossLinks.filter(
-          (l) => scoreText(`${l.operationName} ${l.rootField} ${l.targetField}`, tokens) > 0
-        )
-  ).slice(0, 10);
+  const scoredCrossLinks = crossLinks
+    .map((l) => {
+      const lex = scoreFn(
+        `${l.operationName} ${l.rootField} ${l.targetField} ${l.sourcePath} ${l.targetPath}`,
+        tokens
+      );
+      const isFlowQuery =
+        questionIntent.categories.includes('graphql') ||
+        questionIntent.categories.includes('frontend_backend_flow');
+      return { link: l, score: lex * 4 + (isFlowQuery ? 1 : 0) };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10);
+  const relevantCrossLinks = scoredCrossLinks.map((item) => item.link);
 
-  for (const link of relevantCrossLinks) {
+  for (const { link, score } of scoredCrossLinks) {
+    const linkBoost = precisionMode ? Math.min(48, 12 + score) : 26;
     if (link.sourcePath && !isExcludedContextPath(link.sourcePath)) {
-      fileScoreMap.set(link.sourcePath, (fileScoreMap.get(link.sourcePath) || 0) + 26);
+      fileScoreMap.set(link.sourcePath, (fileScoreMap.get(link.sourcePath) || 0) + linkBoost);
       recordFileReason(link.sourcePath, `cross_language:${link.provenance}`);
     }
     if (link.targetPath && !isExcludedContextPath(link.targetPath)) {
-      fileScoreMap.set(link.targetPath, (fileScoreMap.get(link.targetPath) || 0) + 26);
+      fileScoreMap.set(link.targetPath, (fileScoreMap.get(link.targetPath) || 0) + linkBoost);
       recordFileReason(link.targetPath, `cross_language:${link.provenance}`);
     }
   }
@@ -614,22 +700,25 @@ export async function retrieveRepositoryContext(session, question, options = {})
       ...(parsed.components || []).map((c) => c.name),
       ...(parsed.routes || []).map((r) => `${r.method} ${r.path}`),
     ].join(' ');
-    let s = scoreText(parsed.relativePath, tokens) * 2 + scoreText(symbolNames, tokens);
+    let s = scoreFn(parsed.relativePath, tokens) * 2 + scoreFn(symbolNames, tokens);
 
     if (!isTestQuery && isTestPath(parsed.relativePath) && s > 0) {
       s = Math.max(1, Math.floor(s * 0.25));
     }
 
-    if (s > 0 || (broadArchitecture && fileScoreMap.size < MAX_EXCERPT_FILES)) {
+    if (s > 0 || (broadArchitecture && fileScoreMap.size < maxExcerptFiles)) {
       fileScoreMap.set(parsed.relativePath, (fileScoreMap.get(parsed.relativePath) || 0) + s);
       if (s > 0) recordFileReason(parsed.relativePath, 'lexical_match');
     }
   }
 
-  // Apply test-file penalty uniformly after all boosts (unless user asked about tests)
+  // Apply test/noise filtering uniformly after all boosts (unless user asked about tests or frame matched)
   if (!isTestQuery) {
     for (const [relPath, score] of fileScoreMap.entries()) {
-      if (isTestPath(relPath) && score > 0) {
+      if (hintPathSet.has(relPath)) continue;
+      if (excludeNoiseFiles && isInvestigationNoisePath(relPath)) {
+        fileScoreMap.delete(relPath);
+      } else if (isTestPath(relPath) && score > 0) {
         fileScoreMap.set(relPath, Math.max(1, Math.floor(score * 0.2)));
       }
     }
@@ -637,6 +726,9 @@ export async function retrieveRepositoryContext(session, question, options = {})
 
   for (const relPath of selectedFilePaths) {
     if (!fileScoreMap.has(relPath)) {
+      if (excludeNoiseFiles && !isTestQuery && !hintPathSet.has(relPath) && isInvestigationNoisePath(relPath)) {
+        continue;
+      }
       fileScoreMap.set(relPath, 1);
       recordFileReason(relPath, 'graph_neighbor');
     }
@@ -644,7 +736,7 @@ export async function retrieveRepositoryContext(session, question, options = {})
 
   const candidateFilePaths = Array.from(fileScoreMap.entries())
     .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_EXCERPT_FILES)
+    .slice(0, maxExcerptFiles)
     .map(([relPath]) => relPath);
 
   const rawProfile = session?.profile || session?.analysis?.profile || null;
@@ -702,7 +794,7 @@ export async function retrieveRepositoryContext(session, question, options = {})
   let totalChars = 0;
 
   for (const relPath of candidateFilePaths) {
-    if (seenExcerpts.has(relPath) || totalChars >= MAX_TOTAL_EXCERPT_CHARS) continue;
+    if (seenExcerpts.has(relPath) || totalChars >= maxTotalExcerptChars) continue;
     const excerpt = await readSafeSourceExcerpt(
       session,
       relPath,
@@ -710,8 +802,8 @@ export async function retrieveRepositoryContext(session, question, options = {})
     );
     if (!excerpt) continue;
 
-    if (totalChars + excerpt.content.length > MAX_TOTAL_EXCERPT_CHARS) {
-      const remaining = MAX_TOTAL_EXCERPT_CHARS - totalChars;
+    if (totalChars + excerpt.content.length > maxTotalExcerptChars) {
+      const remaining = maxTotalExcerptChars - totalChars;
       if (remaining < 200) break;
       excerpt.content = `${excerpt.content.slice(0, remaining)}\n... [truncated for context budget]`;
     }

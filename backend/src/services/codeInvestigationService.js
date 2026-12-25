@@ -143,8 +143,115 @@ function stripMarkdownFences(rawText) {
   return match ? match[1].trim() : trimmed;
 }
 
+const DEFAULT_INVESTIGATION_EXCERPT_FILES = 8;
+const DEFAULT_INVESTIGATION_EXCERPT_CHARS = 16000;
+const MAX_EXECUTION_PATHS = 8;
+
+/**
+ * Reconstructs bounded, ordered, provenance-aware execution paths from retrieved
+ * cross-language links and static graph edges. Never fabricates edges.
+ */
+function reconstructExecutionPaths(context) {
+  const paths = [];
+  const crossLinks = Array.isArray(context?.crossLanguageLinks) ? context.crossLanguageLinks : [];
+  const matchedEdges = Array.isArray(context?.matchedEdges) ? context.matchedEdges : [];
+
+  // Index 1-hop outgoing IMPORTS / CALLS edges by source file path
+  const outgoingByFile = new Map();
+  for (const edge of matchedEdges) {
+    if (edge.type !== 'IMPORTS' && edge.type !== 'CALLS') continue;
+    const srcFile = String(edge.source || '').startsWith('file:')
+      ? edge.source.slice(5)
+      : null;
+    const tgtFile = String(edge.target || '').startsWith('file:')
+      ? edge.target.slice(5)
+      : null;
+    if (!srcFile || !tgtFile || srcFile === tgtFile) continue;
+    if (!outgoingByFile.has(srcFile)) outgoingByFile.set(srcFile, []);
+    outgoingByFile.get(srcFile).push({
+      type: edge.type,
+      targetPath: tgtFile,
+      evidence: edge.evidence || edge.resolutionEvidence || edge.label || edge.type,
+      resolutionStatus: edge.type === 'IMPORTS' ? 'resolved' : 'inferred',
+    });
+  }
+
+  // 1. Cross-language paths: source op -> CROSS_LANGUAGE_CALLS -> backend handler -> 1-hop downstream
+  for (const link of crossLinks.slice(0, MAX_EXECUTION_PATHS)) {
+    const steps = [
+      {
+        stage: 'source_operation',
+        filePath: link.sourcePath,
+        line: link.sourceLine || null,
+        symbol: `${link.operationType || 'op'} ${link.operationName || link.rootField || ''}`.trim(),
+        provenance: 'static_ast_or_adapter',
+        resolutionStatus: 'resolved',
+      },
+      {
+        stage: 'cross_language_link',
+        filePath: link.targetPath,
+        line: link.targetLine || null,
+        symbol: link.targetField || link.rootField || null,
+        provenance: link.provenance || 'cross_language_match',
+        resolutionStatus: link.resolutionStatus || 'inferred',
+        requiresAuth: Boolean(link.requiresAuth),
+      },
+    ];
+
+    const downstream = (outgoingByFile.get(link.targetPath) || []).slice(0, 2);
+    for (const d of downstream) {
+      steps.push({
+        stage: 'downstream_dependency',
+        filePath: d.targetPath,
+        line: null,
+        symbol: null,
+        relationship: d.type,
+        provenance: d.evidence,
+        resolutionStatus: d.resolutionStatus,
+      });
+    }
+
+    paths.push({
+      pathId: `cl-${paths.length + 1}`,
+      kind: 'cross_language',
+      provenance: link.provenance || 'cross_language_match',
+      resolutionStatus: link.resolutionStatus || 'inferred',
+      steps,
+      missingLinks: Array.isArray(link.missingLinks) ? link.missingLinks : [],
+    });
+  }
+
+  // 2. Include existing unresolved cross-language operations as explicit missing paths
+  const unresolvedOps = Array.isArray(context?.unresolvedCrossLanguageOps)
+    ? context.unresolvedCrossLanguageOps
+    : [];
+  for (const uop of unresolvedOps.slice(0, 3)) {
+    if (paths.length >= MAX_EXECUTION_PATHS) break;
+    paths.push({
+      pathId: `unres-${paths.length + 1}`,
+      kind: 'unresolved_cross_language',
+      provenance: 'missing_static_link',
+      resolutionStatus: 'unresolved',
+      steps: [
+        {
+          stage: 'source_operation',
+          filePath: uop.sourcePath,
+          line: uop.sourceLine || null,
+          symbol: uop.operationName || uop.rootField || null,
+          provenance: 'static_adapter',
+          resolutionStatus: 'resolved',
+        },
+      ],
+      missingLinks: [uop.reason || 'No matching backend handler found statically.'],
+    });
+  }
+
+  return paths;
+}
+
 function buildDeterministicInvestigation({
   context,
+  executionPaths = [],
   relevantRoute,
   matchedFrames,
   externalFrames,
@@ -222,6 +329,7 @@ function buildDeterministicInvestigation({
       target: e.target,
       evidence: e.evidence || e.resolutionEvidence || null,
     })),
+    executionPaths,
     confidence: matchedFrames.length > 0 ? 'medium' : 'low',
     debuggingSteps: [
       'Inspect the highlighted evidence lines in the read-only Code Viewer.',
@@ -318,7 +426,13 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     hintLineRanges,
     endpoint,
     method,
+    precisionMode: true,
+    excludeNoiseFiles: true,
+    maxExcerptFiles: DEFAULT_INVESTIGATION_EXCERPT_FILES,
+    maxTotalExcerptChars: DEFAULT_INVESTIGATION_EXCERPT_CHARS,
   });
+
+  const executionPaths = reconstructExecutionPaths(context);
 
   const relevantRouteNode = context.matchedNodes.find((n) => n.type === 'api_route') || null;
   const relevantRoute = relevantRouteNode
@@ -348,6 +462,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
       evidence: [],
       relatedFiles: [],
       relatedDependencies: [],
+      executionPaths: [],
       confidence: 'low',
       debuggingSteps: ['Verify the failing file path or endpoint belongs to the ingested repository.'],
       missingInformation: ['Repository-relative file path, error message, or full stack trace.'],
@@ -372,6 +487,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
   if (!geminiStatus.configured) {
     return buildDeterministicInvestigation({
       context,
+      executionPaths,
       relevantRoute,
       matchedFrames,
       externalFrames,
@@ -387,11 +503,13 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     ...context.sourceExcerpts.map((e) => e.filePath),
     ...matchedFrames.map((f) => f.matchedPath),
     ...(relevantRoute?.relativePath ? [relevantRoute.relativePath] : []),
+    ...(context.crossLanguageLinks || []).flatMap((l) => [l.sourcePath, l.targetPath].filter(Boolean)),
   ]);
 
   const userPrompt = [
     'Investigate the reported bug using ONLY the untrusted repository data below.',
     'Every filePath MUST appear verbatim in allowedFiles.',
+    'Do NOT present inferred cross-language links as confirmed runtime execution.',
     '<UNTRUSTED_REPOSITORY_DATA>',
     JSON.stringify({
       allowedFiles: Array.from(allowedFiles),
@@ -399,6 +517,13 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
       matchedStackFrames: matchedFrames.slice(0, 10),
       relevantRoute,
       repositoryProfile: context.repository.profile,
+      executionPaths,
+      crossLanguageLinks: (context.crossLanguageLinks || []).slice(0, 10),
+      unresolvedCrossLanguageOps: (context.unresolvedCrossLanguageOps || []).slice(0, 6),
+      architectureSignals: (context.architectureSignals || []).slice(0, 14),
+      matchingTraces: (context.matchingTraces || []).slice(0, 2),
+      matchingImpacts: (context.matchingImpacts || []).slice(0, 2),
+      unresolvedDependencies: (context.unresolvedDependencies || []).slice(0, 8),
       matchedGraphNodes: context.matchedNodes.slice(0, 18),
       matchedGraphEdges: context.matchedEdges.slice(0, 20),
       sourceExcerpts: context.sourceExcerpts,
@@ -419,6 +544,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
         : 'Gemini investigation request failed.';
     return buildDeterministicInvestigation({
       context,
+      executionPaths,
       relevantRoute,
       matchedFrames,
       externalFrames,
@@ -439,6 +565,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
   if (!parsed || typeof parsed !== 'object' || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
     return buildDeterministicInvestigation({
       context,
+      executionPaths,
       relevantRoute,
       matchedFrames,
       externalFrames,
@@ -499,6 +626,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
       target: e.target,
       evidence: e.evidence || e.resolutionEvidence || null,
     })),
+    executionPaths,
     confidence: ['high', 'medium', 'low'].includes(String(parsed.confidence).toLowerCase())
       ? String(parsed.confidence).toLowerCase()
       : 'medium',

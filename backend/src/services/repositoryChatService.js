@@ -1,5 +1,9 @@
 import { generateGeminiText } from './geminiService.js';
-import { classifyQuestion, QUERY_MODES } from './questionClassifier.js';
+import {
+  classifyQuestion,
+  QUERY_MODES,
+  QUESTION_CATEGORIES,
+} from './questionClassifier.js';
 import { isExcludedContextPath, retrieveRepositoryContext } from './repositoryContextService.js';
 
 const MAX_QUESTION_LENGTH = 1000;
@@ -137,7 +141,17 @@ function updateConversationMemory(session, question, intent, result) {
 
   const compacted = compactOlderTurns(memory);
 
-  if (intent.queryMode !== QUERY_MODES.FOLLOW_UP) {
+  const previousWasGeneral = memory.lastQueryMode === QUERY_MODES.GENERAL_KNOWLEDGE;
+  const introducesNewCategory =
+    intent.primaryCategory &&
+    intent.primaryCategory !== QUESTION_CATEGORIES.SYMBOL_OR_BUG &&
+    intent.primaryCategory !== memory.lastCategory;
+
+  if (
+    intent.queryMode !== QUERY_MODES.FOLLOW_UP ||
+    previousWasGeneral ||
+    introducesNewCategory
+  ) {
     memory.lastTopic = question.slice(0, 120);
   }
   memory.lastCategory = intent.primaryCategory;
@@ -193,12 +207,19 @@ function buildConversationPayload(memory) {
   };
 }
 
-function calibrateConfidence(validated, intent, context) {
+function calibrateConfidence(validated, intent, context, internalEvidence = null) {
   if (intent.queryMode === QUERY_MODES.GENERAL_KNOWLEDGE) {
     return validated;
   }
 
-  const hasVerifiedEvidence = validated.evidence.length > 0 || validated.filesReferenced.length > 0;
+  const internalCount =
+    internalEvidence !== null ? internalEvidence.count : validated.evidence.length;
+  const internalFilesCount =
+    internalEvidence !== null ? internalEvidence.filesCount : validated.filesReferenced.length;
+  const hasInternalEvidence = internalCount > 0 || internalFilesCount > 0;
+  const visibleSuppressed =
+    validated.evidence.length === 0 && validated.filesReferenced.length === 0 && hasInternalEvidence;
+
   const hasProfileGrounding = Boolean(
     context?.repository?.profile?.readmeSummary ||
       context?.repository?.profile?.description ||
@@ -209,38 +230,64 @@ function calibrateConfidence(validated, intent, context) {
     /\b(no\s+(?:payment|evidence|implementation|support|integration|gateway|middleware)|does\s+not\s+(?:appear\s+to\s+)?(?:have|include|use|implement)|not\s+found\s+in|couldn'?t\s+find|no\s+matching)\b/.test(
       answerLower
     );
+  const fullCoverage = Boolean(
+    context?.repository?.summary?.analyzedFiles > 0 &&
+      Array.isArray(context?.repository?.files) &&
+      context.repository.files.length > 0 &&
+      hasProfileGrounding &&
+      !context?.repository?.summary?.pendingFiles
+  );
 
-  // Never allow HIGH confidence when a repository-specific answer has zero supporting evidence
-  if (!hasVerifiedEvidence && validated.confidence === 'high') {
-    const sufficientCoverage = Boolean(
-      isNegativeClaim &&
-        context?.repository?.summary?.analyzedFiles > 0 &&
-        Array.isArray(context?.repository?.files) &&
-        context.repository.files.length > 0 &&
-        hasProfileGrounding &&
-        !context?.repository?.summary?.pendingFiles
-    );
+  // Overview without visible citations: cap HIGH -> MEDIUM when grounded by profile metadata
+  if (intent.isGeneralOverview && !intent.wantsCodeEvidence) {
+    if (validated.confidence === 'high') {
+      validated.confidence = hasProfileGrounding ? 'medium' : 'low';
+    }
+    return validated;
+  }
 
-    if (intent.isGeneralOverview && hasProfileGrounding) {
-      validated.confidence = 'medium';
-    } else if (sufficientCoverage) {
-      validated.confidence = 'medium';
-    } else {
+  // Ordinary conversational follow-ups with suppressed visible citations:
+  // Use actual internal grounding — never collapse to LOW solely because citations are hidden,
+  // and never grant HIGH solely because conversation memory remembers a previous turn.
+  if (intent.queryMode === QUERY_MODES.FOLLOW_UP && !intent.wantsCodeEvidence) {
+    if (hasInternalEvidence && !isNegativeClaim) {
+      if (validated.confidence === 'high') {
+        validated.confidence = 'medium';
+      }
+      return validated;
+    }
+    if (isNegativeClaim) {
+      if (fullCoverage && validated.confidence === 'high') {
+        validated.confidence = 'medium';
+      } else if (!fullCoverage) {
+        validated.confidence = 'low';
+      }
+      return validated;
+    }
+    if (!hasInternalEvidence && validated.confidence === 'high') {
       validated.confidence = 'low';
-      if (
-        !validated.limitations.some((l) => /evidence|coverage|absence/i.test(l))
-      ) {
+      if (!validated.limitations.some((l) => /evidence|coverage|absence/i.test(l))) {
         validated.limitations.push(
           'Insufficient retrieved evidence to confirm or rule this out with high confidence.'
         );
       }
     }
-  } else if (isNegativeClaim && !hasVerifiedEvidence && validated.confidence !== 'low') {
-    const fullCoverage = Boolean(
-      context?.repository?.summary?.analyzedFiles > 0 &&
-        !context?.repository?.summary?.pendingFiles &&
-        hasProfileGrounding
-    );
+    return validated;
+  }
+
+  // Never allow HIGH confidence when a repository-specific answer has zero internal evidence
+  if (!hasInternalEvidence && validated.confidence === 'high') {
+    if (isNegativeClaim && fullCoverage) {
+      validated.confidence = 'medium';
+    } else {
+      validated.confidence = 'low';
+      if (!validated.limitations.some((l) => /evidence|coverage|absence/i.test(l))) {
+        validated.limitations.push(
+          'Insufficient retrieved evidence to confirm or rule this out with high confidence.'
+        );
+      }
+    }
+  } else if (isNegativeClaim && !hasInternalEvidence && !visibleSuppressed && validated.confidence !== 'low') {
     if (!fullCoverage) {
       validated.confidence = 'low';
     }
@@ -683,14 +730,16 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
     sourceExcerpts: [],
     matchingTraces: [],
   };
-  const validated = calibrateConfidence(
-    validateAndSanitizeModelOutput(llmResult.text, safeContext),
-    intent,
-    context
-  );
+  const validated = validateAndSanitizeModelOutput(llmResult.text, safeContext);
 
-  // Retain internal evidence paths for memory BEFORE conditionally hiding visible citations
-  const internalMemoryFiles = [...validated.filesReferenced];
+  // Capture internal evidence state BEFORE conditional citation suppression
+  const internalEvidence = {
+    count: validated.evidence.length,
+    filesCount: validated.filesReferenced.length,
+    files: [...validated.filesReferenced],
+    retrievedExcerptsCount: (context?.sourceExcerpts || []).length,
+  };
+  const internalMemoryFiles = internalEvidence.files;
 
   // Enforce conditional evidence presentation:
   // - general_knowledge: never include artificial repository citations
@@ -705,6 +754,9 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
     validated.evidence = [];
     validated.filesReferenced = [];
   }
+
+  // Calibrate confidence using internal evidence state + actual coverage (NOT visible citations)
+  calibrateConfidence(validated, intent, context, internalEvidence);
 
   const finalResult = {
     ...validated,
@@ -721,12 +773,12 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
         ? internalMemoryFiles
         : (context?.sourceExcerpts || []).slice(0, 3).map((e) => e.filePath).filter(Boolean),
   };
-  const conversationContext = updateConversationMemory(
-    session,
-    trimmedQuestion,
-    intent,
-    memorySeedResult
-  );
+  const conversationContext = {
+    ...updateConversationMemory(session, trimmedQuestion, intent, memorySeedResult),
+    internalEvidenceCount: internalEvidence.count,
+    internalFilesCount: internalEvidence.filesCount,
+    visibleEvidenceCount: finalResult.evidence.length,
+  };
 
   return {
     ...finalResult,

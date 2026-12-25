@@ -484,3 +484,185 @@ test('Stage 1B.9A.1 (11-12): negative feature claims calibrate confidence based 
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Stage 1B.9A.3: Express -> auth topic transition, 5 explanation follow-ups, and overview calibration', async () => {
+  const { session, dir } = await createSampleSession();
+  try {
+    const prompts = [];
+    const deps = makeMockGemini(prompts, () => ({
+      text: JSON.stringify({
+        answer: 'Grounded response.',
+        evidence: [{ filePath: 'server/auth.js', lineStart: 1, lineEnd: 4, description: 'verifySession()' }],
+        filesReferenced: ['server/auth.js'],
+        confidence: 'high',
+        limitations: [],
+        followUpSuggestions: [],
+      }),
+    }));
+
+    // 1. Express general_knowledge sets lastTopic to Express middleware and keeps HIGH confidence
+    const exp = await askRepositoryAssistant(session, 'What is middleware in Express?', { geminiDeps: deps });
+    assert.equal(exp.conversationContext.queryMode, QUERY_MODES.GENERAL_KNOWLEDGE);
+    assert.equal(exp.confidence, 'high');
+    assert.match(session.conversationMemory.lastTopic, /Express/i);
+
+    // 2. Named module question after general_knowledge MUST update active topic to authentication
+    const auth = await askRepositoryAssistant(session, 'What does the authentication module do?', {
+      geminiDeps: deps,
+    });
+    assert.equal(auth.conversationContext.queryMode, QUERY_MODES.REPOSITORY_SPECIFIC);
+    assert.equal(session.conversationMemory.lastCategory, 'authentication');
+    assert.match(session.conversationMemory.lastTopic, /authentication/i);
+
+    // 3-5. Subsequent follow-ups must stay anchored on authentication topic, NOT Express
+    const simp = await askRepositoryAssistant(session, 'Can you explain that in simpler terms?', {
+      geminiDeps: deps,
+    });
+    assert.equal(simp.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(simp.conversationContext.explanationLevel, EXPLANATION_LEVELS.BEGINNER);
+    assert.match(session.conversationMemory.lastTopic, /authentication/i);
+    assert.ok(prompts[prompts.length - 1].contents.includes('authentication module'));
+
+    const why = await askRepositoryAssistant(session, 'Why is it necessary?', { geminiDeps: deps });
+    assert.equal(why.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.match(session.conversationMemory.lastTopic, /authentication/i);
+
+    const next = await askRepositoryAssistant(session, 'What happens after authentication succeeds?', {
+      geminiDeps: deps,
+    });
+    assert.equal(next.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.match(session.conversationMemory.lastTopic, /authentication/i);
+
+    // All 5 explanation follow-up variations
+    const explanationFollowUps = [
+      'How did you determine that?',
+      'How did you know that?',
+      'How did you find that?',
+      'How did you conclude that?',
+      'How did you figure that out?',
+    ];
+    for (const q of explanationFollowUps) {
+      const intent = classifyQuestion(q, session.conversationMemory);
+      assert.equal(intent.isFollowUp, true, `Expected follow-up for: "${q}"`);
+      assert.equal(intent.queryMode, QUERY_MODES.FOLLOW_UP);
+    }
+
+    // Repository overview with zero visible evidence must NOT return HIGH confidence
+    const ov = await askRepositoryAssistant(
+      session,
+      "Hey, can you explain what this project is about? I'm exploring it for the first time.",
+      {
+        geminiDeps: makeMockGemini([], () => ({
+          text: JSON.stringify({
+            answer: 'ShopLite is an order management platform.',
+            evidence: [{ filePath: 'README.md', lineStart: 1, lineEnd: 5, description: 'README' }],
+            filesReferenced: ['README.md'],
+            confidence: 'high',
+            limitations: [],
+            followUpSuggestions: [],
+          }),
+        })),
+      }
+    );
+    assert.deepEqual(ov.evidence, []);
+    assert.equal(ov.confidence, 'medium');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1B.9A.4: internal evidence drives confidence separately from visible citation suppression', async () => {
+  const { session, dir } = await createSampleSession();
+  try {
+    session.analysis = { ...session.analysis, pendingFiles: 0 };
+
+    // Turn 3: Authentication explanation (visible citations shown)
+    const authDeps = makeMockGemini([], () => ({
+      text: JSON.stringify({
+        answer: 'verifySession checks Authorization headers before allowing access.',
+        evidence: [{ filePath: 'server/auth.js', lineStart: 1, lineEnd: 4, description: 'verifySession()' }],
+        filesReferenced: ['server/auth.js'],
+        confidence: 'high',
+        limitations: [],
+        followUpSuggestions: [],
+      }),
+    }));
+    const t3 = await askRepositoryAssistant(session, 'What does the authentication module do?', {
+      geminiDeps: authDeps,
+    });
+    assert.equal(t3.confidence, 'high');
+    assert.equal(t3.conversationContext.internalEvidenceCount, 1);
+    assert.equal(t3.conversationContext.visibleEvidenceCount, 1);
+
+    // Turns 4-6: Grounded non-code follow-ups suppress visible citations WITHOUT collapsing to LOW
+    const t4 = await askRepositoryAssistant(session, 'Can you explain that in simpler terms?', {
+      geminiDeps: authDeps,
+    });
+    assert.equal(t4.evidence.length, 0);
+    assert.equal(t4.conversationContext.visibleEvidenceCount, 0);
+    assert.equal(t4.conversationContext.internalEvidenceCount, 1);
+    assert.equal(t4.confidence, 'medium');
+
+    const t5 = await askRepositoryAssistant(session, 'Why is it necessary?', {
+      geminiDeps: authDeps,
+    });
+    assert.equal(t5.evidence.length, 0);
+    assert.equal(t5.conversationContext.internalEvidenceCount, 1);
+    assert.equal(t5.confidence, 'medium');
+
+    const t6 = await askRepositoryAssistant(session, 'What happens after authentication succeeds?', {
+      geminiDeps: authDeps,
+    });
+    assert.equal(t6.evidence.length, 0);
+    assert.equal(t6.conversationContext.internalEvidenceCount, 1);
+    assert.equal(t6.confidence, 'medium');
+
+    // Ungrounded follow-up (0 internal evidence, non-negative) MUST NOT get HIGH from memory alone
+    const ungrounded = await askRepositoryAssistant(session, 'Elaborate on the secret token rotation policy.', {
+      geminiDeps: makeMockGemini([], () => ({
+        text: JSON.stringify({
+          answer: 'The token rotation policy is not clearly specified.',
+          evidence: [],
+          filesReferenced: [],
+          confidence: 'high',
+          limitations: [],
+          followUpSuggestions: [],
+        }),
+      })),
+    });
+    assert.equal(ungrounded.conversationContext.internalEvidenceCount, 0);
+    assert.equal(ungrounded.confidence, 'low');
+
+    // Turn 8 & Turn 9: Payment gateway (negative claim, full coverage -> MEDIUM; incomplete -> LOW)
+    const payDeps = makeMockGemini([], () => ({
+      text: JSON.stringify({
+        answer: 'No payment gateway integration was found.',
+        evidence: [],
+        filesReferenced: [],
+        confidence: 'high',
+        limitations: ['No payment-related code found in analyzed files.'],
+        followUpSuggestions: [],
+      }),
+    }));
+    const t8 = await askRepositoryAssistant(session, 'Does this project have a payment gateway integration?', {
+      geminiDeps: payDeps,
+    });
+    assert.equal(t8.confidence, 'medium');
+    assert.equal(t8.conversationContext.internalEvidenceCount, 0);
+
+    const t9 = await askRepositoryAssistant(session, 'How did you determine that?', {
+      geminiDeps: payDeps,
+    });
+    assert.equal(t9.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(t9.confidence, 'medium');
+
+    // Incomplete coverage must still cap negative claim at LOW
+    session.analysis = { ...session.analysis, pendingFiles: 12 };
+    const t9Incomplete = await askRepositoryAssistant(session, 'How did you determine that?', {
+      geminiDeps: payDeps,
+    });
+    assert.equal(t9Incomplete.confidence, 'low');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

@@ -167,6 +167,7 @@ const FOLLOW_UP_PATTERNS = [
   /^\s*(?:can you\s+)?show\s+(?:me\s+)?(?:an?\s+example|the\s+(?:relevant\s+)?(?:code|implementation|file|files))/i,
   /^\s*what\s+does\s+the\s+(?:[a-z]+\s+)?(?:module|file|class|function|service|component|previous\s+one)\s+do/i,
   /^\s*how\s+does\s+(?:this|that|it)\s+connect\s+to\s+(?:the\s+)?previous/i,
+  /^\s*how\s+did\s+you\s+(?:(?:determine|know|find|conclude)\s+(?:that|this|it)|figure\s+(?:that|this|it)\s+out)\b/i,
   /^\s*(?:tell me more|go deeper|elaborate|expand on (?:that|this)|continue)/i,
   /^\s*and\s+(?:what about|how about|why|then)/i,
 ];
@@ -252,7 +253,18 @@ export function classifyQuestion(question, conversationMemory = null) {
         (Array.isArray(conversationMemory.recentTurns) && conversationMemory.recentTurns.length > 0))
   );
 
-  const isFollowUp = hasHistory && FOLLOW_UP_PATTERNS.some((re) => re.test(text));
+  const matchesFollowUpPattern = FOLLOW_UP_PATTERNS.some((re) => re.test(text));
+  const introducesNewDomainCategory =
+    categories[0] !== QUESTION_CATEGORIES.SYMBOL_OR_BUG &&
+    categories[0] !== conversationMemory?.lastCategory;
+  const previousWasGeneral =
+    conversationMemory?.lastQueryMode === QUERY_MODES.GENERAL_KNOWLEDGE;
+  const isNamedModuleQuestion =
+    /^\s*what\s+does\s+the\s+[a-z]+\s+(?:module|file|class|function|service|component)\s+do/i.test(text);
+  const isFollowUp =
+    hasHistory &&
+    matchesFollowUpPattern &&
+    !(isNamedModuleQuestion && (previousWasGeneral || introducesNewDomainCategory));
   const wantsCodeEvidence = WANTS_CODE_EVIDENCE_PATTERNS.some((re) => re.test(text));
   const hasRepoAnchor =
     REPO_ANCHOR_PATTERNS.some((re) => re.test(text)) ||
