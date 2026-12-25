@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { resolveImportTarget } from './dependencyResolverService.js';
-import { extractRoutesFromParsedFile } from './routeAnalysisService.js';
+import { resolveMountedRoutes } from './routeAnalysisService.js';
 
 const MAX_TRAVERSAL_DEPTH = 10;
 const MAX_PATHS = 5;
@@ -166,11 +166,16 @@ function inferLayerType(relativePath, fnName) {
   return 'function_call';
 }
 
-function buildImportLookup(parsedFile, discoveredFileSet) {
+function buildImportLookup(parsedFile, discoveredFileSet, resolutionContext = null) {
   const localBindings = new Map(); // localSymbolName -> { targetPath, importedName, line, source }
 
   for (const imp of parsedFile.imports) {
-    const resolved = resolveImportTarget(parsedFile.relativePath, imp.source, discoveredFileSet);
+    const resolved = resolveImportTarget(
+      parsedFile.relativePath,
+      imp.source,
+      discoveredFileSet,
+      resolutionContext
+    );
     if (resolved.resolutionStatus !== 'resolved') continue;
 
     if (imp.defaultImport) {
@@ -244,26 +249,18 @@ export function traceRepositoryDataFlow(session, query) {
 
   const fileMap = new Map(parsedFiles.map((pf) => [pf.relativePath, pf]));
   const importLookupByFile = new Map();
-  const mountedPrefixes = extractMountedPrefixes(parsedFiles, discoveredFileSet);
+  const resolutionContext = session.resolutionContext || null;
 
-  const allRoutes = [];
+  const allRoutes = resolveMountedRoutes(parsedFiles, discoveredFileSet, resolutionContext);
   const allApiCalls = [];
   const allDbCalls = [];
   const limitations = [];
 
   for (const pf of parsedFiles) {
-    importLookupByFile.set(pf.relativePath, buildImportLookup(pf, discoveredFileSet));
-
-    const routes = extractRoutesFromParsedFile(pf).map((r) => {
-      const prefix = mountedPrefixes.get(pf.relativePath) || '';
-      const fullPath = r.path ? `${prefix}${r.path.startsWith('/') ? r.path : `/${r.path}`}` : null;
-      return {
-        ...r,
-        prefix,
-        fullPath,
-      };
-    });
-    allRoutes.push(...routes);
+    importLookupByFile.set(
+      pf.relativePath,
+      buildImportLookup(pf, discoveredFileSet, resolutionContext)
+    );
 
     for (const call of pf.calls) {
       const apiCall = detectApiCall(call, pf.relativePath);

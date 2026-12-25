@@ -8,7 +8,7 @@ import ImpactFileList from './ImpactFileList';
 import ImplementationPlan from './ImplementationPlan';
 import TestingRecommendations from './TestingRecommendations';
 
-export default function CodebaseTimeMachine({ repositoryId, graph }) {
+export default function CodebaseTimeMachine({ repositoryId, graph, onOpenSource }) {
   const [targetType, setTargetType] = useState('auto');
   const [targetValue, setTargetValue] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -209,7 +209,7 @@ export default function CodebaseTimeMachine({ repositoryId, graph }) {
                 <RiskAssessmentPanel risk={impact.riskAssessment} />
               </div>
             </div>
-            <ImpactFileList impact={impact} />
+            <ImpactFileList impact={impact} onOpenSource={onOpenSource} />
             <ImplementationPlan
               impact={impact}
               aiPlan={aiPlan}

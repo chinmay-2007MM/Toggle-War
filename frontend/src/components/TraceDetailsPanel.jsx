@@ -15,7 +15,7 @@ const BADGE_MAP = {
   },
 };
 
-export default function TraceDetailsPanel({ step, trace, onClose }) {
+export default function TraceDetailsPanel({ step, trace, onClose, onOpenSource }) {
   if (!step) {
     return (
       <aside className="w-80 shrink-0 overflow-y-auto border-l border-white/[0.08] bg-[#0d0e13] p-4 font-mono text-xs">
@@ -109,6 +109,24 @@ export default function TraceDetailsPanel({ step, trace, onClose }) {
             {step.evidence}
           </div>
         </div>
+
+        {step.filePath && onOpenSource && (
+          <button
+            type="button"
+            onClick={() =>
+              onOpenSource({
+                filePath: step.filePath,
+                lineStart: step.startLine || 1,
+                lineEnd: step.endLine || step.startLine || 1,
+                title: step.symbolName,
+                evidence: `${step.relationType} — ${step.evidence}`,
+              })
+            }
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#B8F227]/35 bg-[#B8F227]/10 px-3 py-2 text-[11px] font-medium text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
+          >
+            Open Source{step.startLine ? ` (L${step.startLine})` : ''}
+          </button>
+        )}
       </div>
     </aside>
   );

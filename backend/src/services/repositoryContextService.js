@@ -219,11 +219,24 @@ async function readSafeSourceExcerpt(session, relativePath, focusLineRanges = []
 
 /**
  * Retrieves focused, evidence-only context from an analyzed repository session
- * for a natural-language user question. Never includes .env or secret files.
+ * using combined lexical scoring, stack-frame/route hints, and 1-hop graph-neighborhood
+ * expansion. Never includes .env or secret files.
  */
-export async function retrieveRepositoryContext(session, question) {
+export async function retrieveRepositoryContext(session, question, options = {}) {
   const tokens = tokenizeQuestion(question);
   const broadArchitecture = isArchitecturalQuery(tokens);
+  const hintPaths = Array.isArray(options.hintPaths)
+    ? options.hintPaths.filter((p) => typeof p === 'string' && !isExcludedContextPath(p))
+    : [];
+  const hintLineRanges = options.hintLineRanges instanceof Map ? options.hintLineRanges : new Map();
+  const endpointHint =
+    typeof options.endpoint === 'string' && options.endpoint.trim()
+      ? options.endpoint.trim().toLowerCase()
+      : null;
+  const methodHint =
+    typeof options.method === 'string' && options.method.trim()
+      ? options.method.trim().toUpperCase()
+      : null;
 
   const graphNodes = Array.isArray(session?.graph?.nodes) ? session.graph.nodes : [];
   const graphEdges = Array.isArray(session?.graph?.edges) ? session.graph.edges : [];
@@ -235,25 +248,150 @@ export async function retrieveRepositoryContext(session, question) {
     .filter((p) => !isExcludedContextPath(p))
     .slice(0, 60);
 
-  // 1. Score graph nodes against question tokens
-  const scoredNodes = graphNodes
-    .filter((node) => node.type !== 'repository' && !isExcludedContextPath(node.relativePath || 'safe'))
-    .map((node) => {
-      let score =
-        scoreText(node.label, tokens) * 2 +
-        scoreText(node.relativePath, tokens) * 2 +
-        scoreText(node.metadata?.method, tokens) +
-        scoreText(node.metadata?.path, tokens);
+  const nodeById = new Map();
+  for (const node of graphNodes) {
+    nodeById.set(node.id, node);
+  }
 
-      if (broadArchitecture) {
-        if (node.type === 'route') score += 4;
-        else if (node.type === 'file') score += 2;
-        else if (node.type === 'component') score += 2;
+  const hintPathSet = new Set(hintPaths);
+
+  // 1. Seed scoring (lexical + explicit stack-trace/route hints)
+  const seedScoreMap = new Map(); // nodeId -> { score, reasons: Set<string> }
+  const addNodeScore = (nodeId, delta, reason) => {
+    if (!seedScoreMap.has(nodeId)) {
+      seedScoreMap.set(nodeId, { score: 0, reasons: new Set() });
+    }
+    const entry = seedScoreMap.get(nodeId);
+    entry.score += delta;
+    if (reason) entry.reasons.add(reason);
+  };
+
+  for (const node of graphNodes) {
+    if (node.type === 'repository') continue;
+    if (isExcludedContextPath(node.relativePath || 'safe')) continue;
+
+    let lexical =
+      scoreText(node.label, tokens) * 2 +
+      scoreText(node.relativePath, tokens) * 2 +
+      scoreText(node.metadata?.method, tokens) +
+      scoreText(node.metadata?.path, tokens);
+
+    if (lexical > 0) {
+      addNodeScore(node.id, lexical, 'lexical_match');
+    }
+
+    if (node.relativePath && hintPathSet.has(node.relativePath)) {
+      addNodeScore(node.id, 24, 'stack_frame_match');
+    }
+
+    if (endpointHint && node.type === 'api_route') {
+      const routePath = String(node.metadata?.path || '').toLowerCase();
+      const localPath = String(node.metadata?.localPath || '').toLowerCase();
+      const methodMatch = !methodHint || String(node.metadata?.method || '').toUpperCase() === methodHint;
+      if (
+        methodMatch &&
+        (routePath === endpointHint ||
+          localPath === endpointHint ||
+          (routePath && endpointHint.startsWith(routePath.replace(/\/:[^/]+/g, '/'))) ||
+          (routePath && routePath.includes(endpointHint)))
+      ) {
+        addNodeScore(node.id, 30, 'route_match');
       }
+    }
 
-      return { node, score };
-    })
-    .filter((item) => item.score > 0 || broadArchitecture)
+    if (broadArchitecture) {
+      if (node.type === 'api_route') addNodeScore(node.id, 4, 'architecture_overview');
+      else if (node.type === 'file' || node.type === 'component') {
+        addNodeScore(node.id, 2, 'architecture_overview');
+      }
+    }
+  }
+
+  // 2. 1-hop graph-neighborhood expansion from strongest seed nodes
+  const topSeeds = Array.from(seedScoreMap.entries())
+    .sort((a, b) => b[1].score - a[1].score)
+    .slice(0, 10);
+
+  const neighborBonusTypes = new Set([
+    'IMPORTS',
+    'CALLS',
+    'RENDERS_COMPONENT',
+    'HANDLES_ROUTE',
+    'DEFINES',
+  ]);
+
+  const routeChainFrontier = new Set();
+
+  for (const [seedId, seedMeta] of topSeeds) {
+    if (seedMeta.score < 6) continue;
+    const seedNode = nodeById.get(seedId);
+    const seedLabel = seedNode?.label || seedId;
+    const isRouteSeed =
+      seedMeta.reasons.has('route_match') || seedNode?.type === 'api_route';
+
+    for (const edge of graphEdges) {
+      if (!neighborBonusTypes.has(edge.type)) continue;
+      let neighborId = null;
+      if (edge.source === seedId) neighborId = edge.target;
+      else if (edge.target === seedId) neighborId = edge.source;
+      if (!neighborId || neighborId === seedId) continue;
+
+      const neighborNode = nodeById.get(neighborId);
+      if (!neighborNode || neighborNode.type === 'repository' || neighborNode.type === 'folder') {
+        continue;
+      }
+      if (isExcludedContextPath(neighborNode.relativePath || 'safe')) continue;
+
+      const weight =
+        edge.type === 'HANDLES_ROUTE'
+          ? 7
+          : edge.type === 'IMPORTS' || edge.type === 'CALLS'
+            ? 5
+            : 3;
+      addNodeScore(neighborId, weight, `graph_neighbor:${seedLabel}`);
+
+      if (isRouteSeed && neighborNode.type === 'file') {
+        routeChainFrontier.add(neighborId);
+      }
+    }
+  }
+
+  // Bounded route-to-controller-to-service traversal (2 additional outgoing IMPORTS/CALLS hops)
+  const visitedRouteFiles = new Set(routeChainFrontier);
+  let currentFrontier = Array.from(routeChainFrontier);
+  for (let hop = 0; hop < 2 && currentFrontier.length > 0; hop += 1) {
+    const nextFrontier = [];
+    for (const fileNodeId of currentFrontier) {
+      const fromNode = nodeById.get(fileNodeId);
+      const fromLabel = fromNode?.label || fileNodeId;
+      for (const edge of graphEdges) {
+        if (edge.source !== fileNodeId) continue;
+        if (edge.type !== 'IMPORTS' && edge.type !== 'CALLS') continue;
+        const targetNode = nodeById.get(edge.target);
+        if (!targetNode || targetNode.type !== 'file') continue;
+        if (isExcludedContextPath(targetNode.relativePath || 'safe')) continue;
+        if (visitedRouteFiles.has(targetNode.id)) continue;
+
+        visitedRouteFiles.add(targetNode.id);
+        addNodeScore(
+          targetNode.id,
+          hop === 0 ? 12 : 8,
+          `route_downstream:${fromLabel}`
+        );
+        nextFrontier.push(targetNode.id);
+      }
+    }
+    currentFrontier = nextFrontier.slice(0, 8);
+  }
+
+  // 3. Final ranked node selection
+  const scoredNodes = Array.from(seedScoreMap.entries())
+    .map(([nodeId, meta]) => ({
+      node: nodeById.get(nodeId),
+      score: meta.score,
+      reasons: Array.from(meta.reasons),
+    }))
+    .filter((item) => item.node && item.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, MAX_GRAPH_NODES);
 
@@ -265,6 +403,7 @@ export async function retrieveRepositoryContext(session, question) {
     startLine: item.node.startLine ?? null,
     endLine: item.node.endLine ?? null,
     metadata: item.node.metadata || {},
+    selectionReasons: item.reasons.slice(0, 3),
   }));
 
   const selectedNodeIds = new Set(selectedNodes.map((n) => n.id));
@@ -272,7 +411,7 @@ export async function retrieveRepositoryContext(session, question) {
     selectedNodes.map((n) => n.relativePath).filter((p) => p && !isExcludedContextPath(p))
   );
 
-  // 2. Retrieve edges connected to selected nodes (both incoming dependents and outgoing dependencies)
+  // 4. Retrieve edges connected to selected nodes
   const selectedEdges = graphEdges
     .filter((edge) => selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target))
     .slice(0, MAX_GRAPH_EDGES)
@@ -282,9 +421,10 @@ export async function retrieveRepositoryContext(session, question) {
       target: edge.target,
       label: edge.label || edge.type,
       evidence: edge.evidence || null,
+      resolutionEvidence: edge.resolutionEvidence || null,
     }));
 
-  // 3. Reuse matching existing data-flow traces
+  // 5. Reuse matching existing data-flow traces
   const allTraces = session?.traces ? Array.from(session.traces.values()) : [];
   const matchingTraces = allTraces
     .map((trace) => {
@@ -306,7 +446,7 @@ export async function retrieveRepositoryContext(session, question) {
       unresolvedSteps: trace.unresolvedSteps || [],
     }));
 
-  // 4. Reuse matching existing change-impact analyses
+  // 6. Reuse matching existing change-impact analyses
   const allImpacts = session?.impactAnalyses ? Array.from(session.impactAnalyses.values()) : [];
   const matchingImpacts = allImpacts
     .map((impact) => {
@@ -330,16 +470,32 @@ export async function retrieveRepositoryContext(session, question) {
       affectedRoutes: (impact.affectedRoutes || []).slice(0, 8),
     }));
 
-  // 5. Rank files for source excerpt retrieval
+  // 7. Rank files for deduplicated source excerpt retrieval
   const fileScoreMap = new Map();
+  const fileReasonsMap = new Map();
   const focusLinesByFile = new Map();
 
-  for (const { node, score } of scoredNodes) {
+  const recordFileReason = (relPath, reason) => {
+    if (!fileReasonsMap.has(relPath)) fileReasonsMap.set(relPath, new Set());
+    fileReasonsMap.get(relPath).add(reason);
+  };
+
+  for (const hp of hintPaths) {
+    fileScoreMap.set(hp, (fileScoreMap.get(hp) || 0) + 40);
+    recordFileReason(hp, 'stack_frame_match');
+    const ranges = hintLineRanges.get(hp);
+    if (Array.isArray(ranges) && ranges.length > 0) {
+      focusLinesByFile.set(hp, [...ranges]);
+    }
+  }
+
+  for (const { node, score, reasons } of scoredNodes) {
     if (node.relativePath && !isExcludedContextPath(node.relativePath)) {
       fileScoreMap.set(
         node.relativePath,
         (fileScoreMap.get(node.relativePath) || 0) + score
       );
+      for (const r of reasons) recordFileReason(node.relativePath, r);
       if (node.startLine) {
         if (!focusLinesByFile.has(node.relativePath)) {
           focusLinesByFile.set(node.relativePath, []);
@@ -363,12 +519,14 @@ export async function retrieveRepositoryContext(session, question) {
     const s = scoreText(parsed.relativePath, tokens) * 2 + scoreText(symbolNames, tokens);
     if (s > 0 || (broadArchitecture && fileScoreMap.size < MAX_EXCERPT_FILES)) {
       fileScoreMap.set(parsed.relativePath, (fileScoreMap.get(parsed.relativePath) || 0) + s);
+      if (s > 0) recordFileReason(parsed.relativePath, 'lexical_match');
     }
   }
 
   for (const relPath of selectedFilePaths) {
     if (!fileScoreMap.has(relPath)) {
       fileScoreMap.set(relPath, 1);
+      recordFileReason(relPath, 'graph_neighbor');
     }
   }
 
@@ -378,10 +536,11 @@ export async function retrieveRepositoryContext(session, question) {
     .map(([relPath]) => relPath);
 
   const sourceExcerpts = [];
+  const seenExcerpts = new Set();
   let totalChars = 0;
 
   for (const relPath of candidateFilePaths) {
-    if (totalChars >= MAX_TOTAL_EXCERPT_CHARS) break;
+    if (seenExcerpts.has(relPath) || totalChars >= MAX_TOTAL_EXCERPT_CHARS) continue;
     const excerpt = await readSafeSourceExcerpt(
       session,
       relPath,
@@ -395,13 +554,30 @@ export async function retrieveRepositoryContext(session, question) {
       excerpt.content = `${excerpt.content.slice(0, remaining)}\n... [truncated for context budget]`;
     }
 
+    seenExcerpts.add(relPath);
     totalChars += excerpt.content.length;
-    sourceExcerpts.push(excerpt);
+    sourceExcerpts.push({
+      ...excerpt,
+      selectionReasons: Array.from(fileReasonsMap.get(relPath) || []).slice(0, 3),
+    });
   }
 
   const unresolvedDependencies = (session?.analysis?.unresolvedDependencies || [])
-    .filter((u) => !isExcludedContextPath(u.sourceFile || ''))
+    .filter((u) => !isExcludedContextPath(u.sourceFile || u.sourcePath || ''))
     .slice(0, 15);
+
+  const rawProfile = session?.profile || session?.analysis?.profile || null;
+  const profileSummary = rawProfile
+    ? {
+        projectName: rawProfile.projectName || null,
+        primaryLanguage: rawProfile.primaryLanguage || null,
+        frameworks: (rawProfile.frameworks || []).map((f) => f.name).slice(0, 8),
+        entryPoints: (rawProfile.entryPoints || []).slice(0, 5).map((e) => e.path),
+        readmeSummary: rawProfile.readme?.summary
+          ? rawProfile.readme.summary.slice(0, 400)
+          : null,
+      }
+    : null;
 
   return {
     repository: {
@@ -409,6 +585,7 @@ export async function retrieveRepositoryContext(session, question) {
       name: session.name,
       source: session.source,
       summary: session.analysis || null,
+      profile: profileSummary,
       files: safeDiscoveredPaths,
     },
     tokens,

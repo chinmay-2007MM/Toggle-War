@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { parseSourceContent } from './astParserService.js';
-import { resolveImportTarget } from './dependencyResolverService.js';
-import { extractRoutesFromParsedFile } from './routeAnalysisService.js';
+import { createSharedAstProject } from './astParserService.js';
+import {
+  buildModuleResolutionContext,
+  resolveImportTarget,
+} from './dependencyResolverService.js';
+import { resolveMountedRoutes } from './routeAnalysisService.js';
 import { buildRepositoryProfile } from './repositoryProfileService.js';
 
 const JS_TS_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
@@ -45,7 +48,8 @@ export async function analyzeRepositorySession(session) {
     metadata: { source: session.source },
   });
 
-  // Parse all discovered JS/TS files
+  // Parse all discovered JS/TS files using a single shared ts-morph Project
+  const sharedAst = createSharedAstProject();
   let analyzedFilesCount = 0;
   for (const fileInfo of discoveredFiles) {
     if (!JS_TS_EXTENSIONS.has(fileInfo.extension)) {
@@ -64,7 +68,7 @@ export async function analyzeRepositorySession(session) {
       continue;
     }
 
-    const parsed = parseSourceContent(fileInfo.relativePath, content, fileInfo.extension);
+    const parsed = sharedAst.parseSource(fileInfo.relativePath, content, fileInfo.extension);
     if (!parsed.ok) {
       failedFiles.push({
         relativePath: fileInfo.relativePath,
@@ -75,6 +79,29 @@ export async function analyzeRepositorySession(session) {
 
     analyzedFilesCount += 1;
     parsedFiles.push(parsed);
+  }
+
+  // Build profile and module-resolution context once per analysis
+  let profile = null;
+  try {
+    profile = await buildRepositoryProfile(session, { parsedFiles });
+  } catch {
+    profile = null;
+  }
+
+  const resolutionContext = await buildModuleResolutionContext({
+    rootDir: session.tempDir,
+    discoveredFileSet,
+    profile,
+  });
+
+  // Resolve mounted Express routes across all parsed files once
+  const mountedRoutesByFile = new Map();
+  for (const route of resolveMountedRoutes(parsedFiles, discoveredFileSet, resolutionContext)) {
+    if (!mountedRoutesByFile.has(route.relativePath)) {
+      mountedRoutesByFile.set(route.relativePath, []);
+    }
+    mountedRoutesByFile.get(route.relativePath).push(route);
   }
 
   // Index functions & components by name for static call/render resolution
@@ -134,7 +161,7 @@ export async function analyzeRepositorySession(session) {
     }
 
     const fileNodeId = `file:${relPath}`;
-    const routes = extractRoutesFromParsedFile(parsed);
+    const routes = mountedRoutesByFile.get(relPath) || [];
 
     addNode({
       id: fileNodeId,
@@ -263,6 +290,9 @@ export async function analyzeRepositorySession(session) {
         metadata: {
           method: route.method,
           path: route.path,
+          localPath: route.localPath ?? route.path,
+          mountPrefix: route.prefix || '',
+          mountChain: route.mountChain || [],
           handlerName: route.handlerName,
           resolutionStatus: route.resolutionStatus,
         },
@@ -279,10 +309,15 @@ export async function analyzeRepositorySession(session) {
       });
     }
 
-    // Imports & Dependencies
+    // Imports & Dependencies (with alias/baseUrl/workspace resolution)
     const resolvedLocalTargets = new Set();
     for (const imp of parsed.imports) {
-      const resolved = resolveImportTarget(relPath, imp.source, discoveredFileSet);
+      const resolved = resolveImportTarget(
+        relPath,
+        imp.source,
+        discoveredFileSet,
+        resolutionContext
+      );
 
       if (resolved.resolutionStatus === 'resolved') {
         totalDependencies += 1;
@@ -296,6 +331,7 @@ export async function analyzeRepositorySession(session) {
           sourcePath: relPath,
           line: imp.line,
           evidence: `import "${imp.source}"`,
+          resolutionEvidence: resolved.resolutionEvidence || 'relative_path',
           resolutionStatus: 'resolved',
         });
       } else if (resolved.resolutionStatus === 'external') {
@@ -379,13 +415,6 @@ export async function analyzeRepositorySession(session) {
     edges,
   };
 
-  let profile = null;
-  try {
-    profile = await buildRepositoryProfile(session, { parsedFiles, graph });
-  } catch {
-    profile = null;
-  }
-
   const summary = {
     repositoryId: session.id,
     totalFiles: session.discovery?.totalFiles || discoveredFiles.length,
@@ -407,6 +436,7 @@ export async function analyzeRepositorySession(session) {
     unresolvedDependencies,
     parsedFiles,
     profile,
+    resolutionContext,
     graph,
   };
 }

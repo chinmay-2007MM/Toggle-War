@@ -53,10 +53,30 @@ const nodeTypes = {
   architecture: ArchitectureNode,
 };
 
-function computeLayout(rawNodes, rawEdges, visibleTypes, searchQuery) {
+const MAX_VISIBLE_NODES = 180;
+
+function computeLayout(
+  rawNodes,
+  rawEdges,
+  visibleTypes,
+  searchQuery,
+  focusNodeId = null
+) {
   const query = searchQuery.trim().toLowerCase();
 
-  const filteredRawNodes = rawNodes.filter((n) => {
+  let neighborhoodIds = null;
+  if (focusNodeId) {
+    neighborhoodIds = new Set([focusNodeId]);
+    for (const e of rawEdges) {
+      if (e.source === focusNodeId) neighborhoodIds.add(e.target);
+      if (e.target === focusNodeId) neighborhoodIds.add(e.source);
+    }
+  }
+
+  const matchedNodes = rawNodes.filter((n) => {
+    if (neighborhoodIds) {
+      return neighborhoodIds.has(n.id);
+    }
     if (n.type !== 'repository' && !visibleTypes.has(n.type)) {
       return false;
     }
@@ -66,6 +86,11 @@ function computeLayout(rawNodes, rawEdges, visibleTypes, searchQuery) {
     }
     return true;
   });
+
+  const isCapped = !neighborhoodIds && matchedNodes.length > MAX_VISIBLE_NODES;
+  const filteredRawNodes = isCapped
+    ? matchedNodes.slice(0, MAX_VISIBLE_NODES)
+    : matchedNodes;
 
   const visibleIds = new Set(filteredRawNodes.map((n) => n.id));
 
@@ -134,10 +159,10 @@ function computeLayout(rawNodes, rawEdges, visibleTypes, searchQuery) {
       data: e,
     }));
 
-  return { flowNodes, flowEdges };
+  return { flowNodes, flowEdges, isCapped, totalMatched: matchedNodes.length };
 }
 
-function ExplorerCanvas({ graph, analysis }) {
+function ExplorerCanvas({ graph, analysis, onOpenSource }) {
   const { fitView } = useReactFlow();
   const isLargeGraph = (graph?.nodes?.length || 0) > 80;
 
@@ -148,6 +173,7 @@ function ExplorerCanvas({ graph, analysis }) {
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNode, setSelectedNode] = useState(null);
+  const [focusNeighborhood, setFocusNeighborhood] = useState(false);
 
   useEffect(() => {
     setVisibleTypes(
@@ -156,6 +182,7 @@ function ExplorerCanvas({ graph, analysis }) {
         : new Set(NODE_TYPES_CONFIG.map((t) => t.id))
     );
     setSelectedNode(null);
+    setFocusNeighborhood(false);
   }, [graph]);
 
   const typeCounts = useMemo(() => {
@@ -166,15 +193,16 @@ function ExplorerCanvas({ graph, analysis }) {
     return counts;
   }, [graph]);
 
-  const { flowNodes, flowEdges } = useMemo(
+  const { flowNodes, flowEdges, isCapped, totalMatched } = useMemo(
     () =>
       computeLayout(
         graph?.nodes || [],
         graph?.edges || [],
         visibleTypes,
-        searchQuery
+        searchQuery,
+        focusNeighborhood && selectedNode ? selectedNode.id : null
       ),
-    [graph, visibleTypes, searchQuery]
+    [graph, visibleTypes, searchQuery, focusNeighborhood, selectedNode]
   );
 
   const selectedNodeEdges = useMemo(() => {
@@ -217,6 +245,24 @@ function ExplorerCanvas({ graph, analysis }) {
           <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
             {flowNodes.length} / {graph.nodes.length} nodes · {flowEdges.length} edges
           </span>
+          {isCapped && (
+            <span className="rounded-full border border-amber-400/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] text-amber-200">
+              Capped at {MAX_VISIBLE_NODES} of {totalMatched} matched — use search or focus
+            </span>
+          )}
+          {selectedNode && (
+            <button
+              type="button"
+              onClick={() => setFocusNeighborhood((v) => !v)}
+              className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition cursor-pointer ${
+                focusNeighborhood
+                  ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-[#B8F227]'
+                  : 'border-white/15 bg-white/[0.04] text-zinc-300 hover:border-white/30'
+              }`}
+            >
+              {focusNeighborhood ? 'Exit Focus' : 'Focus Neighborhood'}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -338,6 +384,23 @@ function ExplorerCanvas({ graph, analysis }) {
                   <div className="mt-0.5 break-all text-zinc-200">
                     {selectedNode.relativePath}
                   </div>
+                  {onOpenSource && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenSource({
+                          filePath: selectedNode.relativePath,
+                          lineStart: selectedNode.startLine || 1,
+                          lineEnd: selectedNode.endLine || selectedNode.startLine || 1,
+                          title: selectedNode.label,
+                          evidence: `${selectedNode.type} node`,
+                        })
+                      }
+                      className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#B8F227]/35 bg-[#B8F227]/10 px-3 py-1.5 text-[11px] font-medium text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
+                    >
+                      View Source{selectedNode.startLine ? ` (L${selectedNode.startLine})` : ''}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -413,11 +476,11 @@ function ExplorerCanvas({ graph, analysis }) {
   );
 }
 
-export default function ArchitectureExplorer({ graph, analysis }) {
+export default function ArchitectureExplorer({ graph, analysis, onOpenSource }) {
   return (
     <section className="animate-fade-up mx-auto max-w-7xl px-6 pb-20">
       <ReactFlowProvider>
-        <ExplorerCanvas graph={graph} analysis={analysis} />
+        <ExplorerCanvas graph={graph} analysis={analysis} onOpenSource={onOpenSource} />
       </ReactFlowProvider>
     </section>
   );

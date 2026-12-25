@@ -73,7 +73,7 @@ function buildFlowFromPath(pathObj) {
   return { nodes, edges };
 }
 
-export default function DataFlowExplorer({ repositoryId }) {
+export default function DataFlowExplorer({ repositoryId, onOpenSource }) {
   const [query, setQuery] = useState('');
   const [isTracing, setIsTracing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -220,6 +220,7 @@ export default function DataFlowExplorer({ repositoryId }) {
               step={selectedStep}
               trace={trace}
               onClose={() => setSelectedStep(null)}
+              onOpenSource={onOpenSource}
             />
           </div>
         )}

@@ -4,6 +4,7 @@ import { analyzeRepositorySession } from '../services/repositoryGraphService.js'
 import { traceRepositoryDataFlow } from '../services/dataFlowTracingService.js';
 import { analyzeChangeImpact } from '../services/changeImpactService.js';
 import { generateChangePlan } from '../services/changePlanningService.js';
+import { readSessionSourceFile } from '../services/repositoryFileService.js';
 import {
   beginSessionOperation,
   endSessionOperation,
@@ -376,6 +377,37 @@ export async function handleGenerateChangePlan(req, res, next) {
       success: true,
       analysisId,
       plan,
+    });
+  } catch (err) {
+    next(err);
+  } finally {
+    endSessionOperation(repositoryId);
+  }
+}
+
+export async function handleGetFileContent(req, res, next) {
+  const { repositoryId } = req.params;
+  const { path: filePath, startLine, endLine } = req.query || {};
+
+  const session = beginSessionOperation(repositoryId);
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
+  try {
+    const file = await readSessionSourceFile(session, filePath, {
+      startLine,
+      endLine,
+    });
+    res.status(200).json({
+      success: true,
+      repositoryId,
+      file,
     });
   } catch (err) {
     next(err);

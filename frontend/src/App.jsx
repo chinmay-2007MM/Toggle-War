@@ -8,6 +8,8 @@ import ArchitectureExplorer from './components/ArchitectureExplorer';
 import DataFlowExplorer from './components/DataFlowExplorer';
 import CodebaseTimeMachine from './components/time-machine/CodebaseTimeMachine';
 import RepositoryAssistant from './components/RepositoryAssistant';
+import BugInvestigator from './components/BugInvestigator';
+import CodeViewerDrawer from './components/CodeViewerDrawer';
 import FeatureReleaseCenter from './components/release/FeatureReleaseCenter';
 import AboutPage from './components/AboutPage';
 import Footer from './components/Footer';
@@ -34,6 +36,7 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState('');
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState('architecture');
+  const [codeViewerTarget, setCodeViewerTarget] = useState(null);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -109,6 +112,7 @@ export default function App() {
     setAnalysis(null);
     setGraph(null);
     setAnalysisError('');
+    setCodeViewerTarget(null);
   };
 
   return (
@@ -189,6 +193,17 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveWorkspaceTab('investigate')}
+                  className={`rounded-xl border px-4 py-2 font-mono text-xs transition cursor-pointer ${
+                    activeWorkspaceTab === 'investigate'
+                      ? 'border-[#B8F227]/50 bg-[#B8F227]/15 text-white'
+                      : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Bug Investigator
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleNavigate('release')}
                   className="ml-auto rounded-xl border border-[#B8F227]/35 bg-[#B8F227]/10 px-4 py-2 font-mono text-xs text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
                 >
@@ -198,19 +213,38 @@ export default function App() {
             )}
 
             {graph && activeWorkspaceTab === 'architecture' && (
-              <ArchitectureExplorer graph={graph} analysis={analysis} />
+              <ArchitectureExplorer
+                graph={graph}
+                analysis={analysis}
+                onOpenSource={setCodeViewerTarget}
+              />
             )}
             {graph && activeWorkspaceTab === 'dataflow' && (
-              <DataFlowExplorer repositoryId={ingestedRepo.id} />
+              <DataFlowExplorer
+                repositoryId={ingestedRepo.id}
+                onOpenSource={setCodeViewerTarget}
+              />
             )}
             {graph && activeWorkspaceTab === 'timemachine' && (
-              <CodebaseTimeMachine repositoryId={ingestedRepo.id} graph={graph} />
+              <CodebaseTimeMachine
+                repositoryId={ingestedRepo.id}
+                graph={graph}
+                onOpenSource={setCodeViewerTarget}
+              />
             )}
             {graph && activeWorkspaceTab === 'assistant' && (
               <RepositoryAssistant
                 repositoryId={ingestedRepo.id}
                 repositoryName={ingestedRepo.name}
                 onOpenArchitecture={() => setActiveWorkspaceTab('architecture')}
+                onOpenSource={setCodeViewerTarget}
+              />
+            )}
+            {graph && activeWorkspaceTab === 'investigate' && (
+              <BugInvestigator
+                repositoryId={ingestedRepo.id}
+                repositoryName={ingestedRepo.name}
+                onOpenSource={setCodeViewerTarget}
               />
             )}
           </div>
@@ -228,6 +262,12 @@ export default function App() {
       </main>
 
       <Footer health={health} onNavigate={handleNavigate} />
+
+      <CodeViewerDrawer
+        repositoryId={ingestedRepo?.id || null}
+        target={codeViewerTarget}
+        onClose={() => setCodeViewerTarget(null)}
+      />
     </div>
   );
 }

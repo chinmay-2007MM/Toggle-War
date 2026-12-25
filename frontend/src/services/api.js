@@ -170,3 +170,18 @@ export async function askRepositoryChat(repositoryId, question) {
   });
   return response.data;
 }
+
+export async function fetchRepositoryFileContent(repositoryId, filePath, options = {}) {
+  const params = { path: filePath };
+  if (options.startLine) params.startLine = options.startLine;
+  if (options.endLine) params.endLine = options.endLine;
+  const response = await apiClient.get(`/api/repos/${repositoryId}/files/content`, {
+    params,
+  });
+  return response.data;
+}
+
+export async function investigateBug(repositoryId, payload) {
+  const response = await apiClient.post(`/api/repos/${repositoryId}/investigate`, payload);
+  return response.data;
+}

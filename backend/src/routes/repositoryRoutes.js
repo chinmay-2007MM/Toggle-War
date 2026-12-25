@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import {
   handleAnalyzeRepository,
   handleGenerateChangePlan,
+  handleGetFileContent,
   handleGetImpactAnalysisById,
   handleGetRepositoryAnalysis,
   handleGetRepositoryGraph,
@@ -37,6 +38,7 @@ export function createRepositoryRouter(options = {}) {
   router.post('/:repositoryId/analyze', aiLimiter, handleAnalyzeRepository);
   router.get('/:repositoryId/graph', generalLimiter, handleGetRepositoryGraph);
   router.get('/:repositoryId/analysis', generalLimiter, handleGetRepositoryAnalysis);
+  router.get('/:repositoryId/files/content', generalLimiter, handleGetFileContent);
   router.post('/:repositoryId/trace', aiLimiter, handleTraceRepository);
   router.get('/:repositoryId/traces', generalLimiter, handleListTraces);
   router.get('/:repositoryId/traces/:traceId', generalLimiter, handleGetTraceById);

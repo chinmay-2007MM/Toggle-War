@@ -106,7 +106,7 @@ app.use('/api/auth', authRoutes);
     const indirectPaths = impact.indirectDependents.map((d) => d.relativePath || d.label);
     assert.ok(indirectPaths.includes('backend/src/routes/authRoutes.js'));
     assert.ok(indirectPaths.includes('backend/src/server.js'));
-    assert.ok(impact.affectedRoutes.some((r) => r.label === 'POST /login'));
+    assert.ok(impact.affectedRoutes.some((r) => r.label === 'POST /api/auth/login'));
 
     // Unresolved dependency reported
     assert.ok(

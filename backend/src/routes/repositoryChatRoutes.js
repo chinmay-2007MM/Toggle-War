@@ -1,5 +1,8 @@
 import { Router } from 'express';
-import { handleRepositoryChat } from '../controllers/repositoryChatController.js';
+import {
+  handleInvestigateBug,
+  handleRepositoryChat,
+} from '../controllers/repositoryChatController.js';
 
 export function createRepositoryChatRouter(options = {}) {
   const router = Router();
@@ -7,6 +10,7 @@ export function createRepositoryChatRouter(options = {}) {
   const aiLimiter = limiters.aiAndAnalysis || ((_req, _res, next) => next());
 
   router.post('/:repositoryId/chat', aiLimiter, handleRepositoryChat);
+  router.post('/:repositoryId/investigate', aiLimiter, handleInvestigateBug);
 
   return router;
 }

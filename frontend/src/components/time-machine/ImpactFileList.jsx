@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { FileCode2, Search } from 'lucide-react';
 
-export default function ImpactFileList({ impact }) {
+export default function ImpactFileList({ impact, onOpenSource }) {
   const [filter, setFilter] = useState('');
   const [selectedDep, setSelectedDep] = useState(null);
 
@@ -98,6 +98,23 @@ export default function ImpactFileList({ impact }) {
                   <div className="text-[11px] text-zinc-400">
                     Path: {selectedDep.dependencyPath.join(' → ')}
                   </div>
+                )}
+                {selectedDep.relativePath && onOpenSource && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenSource({
+                        filePath: selectedDep.relativePath,
+                        lineStart: selectedDep.line || 1,
+                        lineEnd: selectedDep.line || 1,
+                        title: selectedDep.label,
+                        evidence: `${selectedDep.relationshipType} — ${selectedDep.evidence}`,
+                      })
+                    }
+                    className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#B8F227]/35 bg-[#B8F227]/10 px-3 py-1.5 text-[11px] font-medium text-[#B8F227] transition hover:bg-[#B8F227]/20 cursor-pointer"
+                  >
+                    View Source{selectedDep.line ? ` (L${selectedDep.line})` : ''}
+                  </button>
                 )}
               </div>
             ) : (

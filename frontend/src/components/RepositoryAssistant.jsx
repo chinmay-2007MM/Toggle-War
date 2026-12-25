@@ -28,7 +28,12 @@ const CONFIDENCE_STYLES = {
   low: 'border-rose-400/40 bg-rose-500/15 text-rose-300',
 };
 
-export default function RepositoryAssistant({ repositoryId, repositoryName, onOpenArchitecture }) {
+export default function RepositoryAssistant({
+  repositoryId,
+  repositoryName,
+  onOpenArchitecture,
+  onOpenSource,
+}) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -237,9 +242,19 @@ export default function RepositoryAssistant({ repositoryId, repositoryName, onOp
                         {msg.evidence.length > 0 ? (
                           <div className="space-y-2">
                             {msg.evidence.map((ev, idx) => (
-                              <div
+                              <button
                                 key={`${ev.filePath}-${idx}`}
-                                className="rounded-lg border border-white/[0.06] bg-white/[0.02] p-2.5"
+                                type="button"
+                                onClick={() =>
+                                  onOpenSource?.({
+                                    filePath: ev.filePath,
+                                    lineStart: ev.lineStart || 1,
+                                    lineEnd: ev.lineEnd || ev.lineStart || 1,
+                                    title: 'AI Assistant Evidence',
+                                    evidence: ev.description,
+                                  })
+                                }
+                                className="w-full rounded-lg border border-white/[0.06] bg-white/[0.02] p-2.5 text-left transition hover:border-[#B8F227]/40 hover:bg-[#B8F227]/[0.05] cursor-pointer"
                               >
                                 <div className="flex flex-wrap items-center gap-2 text-[11px]">
                                   <FileCode2 className="h-3.5 w-3.5 text-[#B8F227]" />
@@ -252,9 +267,14 @@ export default function RepositoryAssistant({ repositoryId, repositoryName, onOp
                                         : ''}
                                     </span>
                                   )}
+                                  {onOpenSource && (
+                                    <span className="ml-auto text-[10px] text-[#B8F227]">
+                                      View Source →
+                                    </span>
+                                  )}
                                 </div>
                                 <p className="mt-1 text-[11px] text-zinc-400">{ev.description}</p>
-                              </div>
+                              </button>
                             ))}
                           </div>
                         ) : (
@@ -269,12 +289,21 @@ export default function RepositoryAssistant({ repositoryId, repositoryName, onOp
                               Referenced Files:
                             </span>
                             {msg.filesReferenced.map((file) => (
-                              <span
+                              <button
                                 key={file}
-                                className="rounded border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-300"
+                                type="button"
+                                onClick={() =>
+                                  onOpenSource?.({
+                                    filePath: file,
+                                    lineStart: 1,
+                                    lineEnd: 1,
+                                    title: 'Referenced File',
+                                  })
+                                }
+                                className="rounded border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-300 transition hover:border-[#B8F227]/40 hover:text-[#B8F227] cursor-pointer"
                               >
                                 {file}
-                              </span>
+                              </button>
                             ))}
                           </div>
                         )}
