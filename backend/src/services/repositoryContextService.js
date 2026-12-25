@@ -61,7 +61,39 @@ const ARCHITECTURAL_KEYWORDS = new Set([
   'modules',
   'layers',
   'entrypoints',
+  'project',
+  'purpose',
+  'solve',
+  'problem',
+  'tech',
+  'technology',
+  'technologies',
+  'framework',
+  'frameworks',
+  'backend',
+  'frontend',
+  'component',
+  'components',
+  'request',
+  'flow',
+  'django',
+  'python',
+  'nextjs',
+  'next',
+  'api',
 ]);
+
+const GENERAL_REPO_PATTERNS = [
+  /\bwhat\s+is\s+this\s+(project|repo|repository|codebase|app)\b/i,
+  /\bwhat\s+does\s+this\s+(project|repo|repository|codebase|app)\s+do\b/i,
+  /\bexplain\s+(what\s+)?this\s+(project|repo|repository|codebase|app)\b/i,
+  /\bwhat\s+problem\s+does\s+(it|this)\s+solve\b/i,
+  /\bwhich\s+(technologies|frameworks|languages|tools)\b/i,
+  /\btech\s+stack\b/i,
+  /\bmain\s+(backend|frontend|components|modules)\b/i,
+  /\bhow\s+does\s+a\s+request\s+flow\b/i,
+  /\bproject\s+about\b/i,
+];
 
 const SENSITIVE_PATH_PATTERNS = [
   /(^|\/)\.env(\.|$)/i,
@@ -147,8 +179,9 @@ function tokenizeQuestion(question) {
   return Array.from(expanded);
 }
 
-function isArchitecturalQuery(tokens) {
-  return tokens.some((t) => ARCHITECTURAL_KEYWORDS.has(t));
+function isArchitecturalQuery(tokens, question = '') {
+  if (tokens.some((t) => ARCHITECTURAL_KEYWORDS.has(t))) return true;
+  return GENERAL_REPO_PATTERNS.some((re) => re.test(String(question || '')));
 }
 
 function scoreText(text, tokens) {
@@ -224,7 +257,7 @@ async function readSafeSourceExcerpt(session, relativePath, focusLineRanges = []
  */
 export async function retrieveRepositoryContext(session, question, options = {}) {
   const tokens = tokenizeQuestion(question);
-  const broadArchitecture = isArchitecturalQuery(tokens);
+  const broadArchitecture = isArchitecturalQuery(tokens, question);
   const hintPaths = Array.isArray(options.hintPaths)
     ? options.hintPaths.filter((p) => typeof p === 'string' && !isExcludedContextPath(p))
     : [];
@@ -508,6 +541,9 @@ export async function retrieveRepositoryContext(session, question, options = {})
     }
   }
 
+  const isTestQuery = /\b(test|tests|spec|fuzz|pytest|jest|playwright)\b/i.test(String(question || ''));
+  const isTestPath = (relPath) => /(^|\/)(tests?|__tests__|fuzz|e2e)(\/|$)|\.(test|spec)\.[jt]sx?$/i.test(relPath);
+
   for (const parsed of parsedFiles) {
     if (isExcludedContextPath(parsed.relativePath)) continue;
     const symbolNames = [
@@ -516,7 +552,27 @@ export async function retrieveRepositoryContext(session, question, options = {})
       ...(parsed.components || []).map((c) => c.name),
       ...(parsed.routes || []).map((r) => `${r.method} ${r.path}`),
     ].join(' ');
-    const s = scoreText(parsed.relativePath, tokens) * 2 + scoreText(symbolNames, tokens);
+    let s = scoreText(parsed.relativePath, tokens) * 2 + scoreText(symbolNames, tokens);
+
+    // Boost key configuration/schema/router/client files when asking about them
+    const lowerPath = parsed.relativePath.toLowerCase();
+    const qLower = String(question || '').toLowerCase();
+    if (/django.*app|registered|installed_apps/.test(qLower) && /\/settings\/(base|common|__init__)\.py$/.test(lowerPath)) {
+      s += 45;
+    }
+    if (/graphql.*schema|schema.*defined/.test(qLower) && /(settings\/graphql\.py|\/schema\.py|graphql\/schema)/.test(lowerPath)) {
+      s += 45;
+    }
+    if (/api.*route|routes?\s+config|connected.*handler/.test(qLower) && /(settings\/urls\.py|\/urls\.py|\/rest\/v\d+\/__init__\.py)/.test(lowerPath)) {
+      s += 40;
+    }
+    if (/frontend.*communicat|communicate.*backend/.test(qLower) && /(apolloclient|fetchcsrf|graphql-codegen|api\/client)/.test(lowerPath)) {
+      s += 40;
+    }
+    if (!isTestQuery && isTestPath(parsed.relativePath) && s > 0) {
+      s = Math.max(1, Math.floor(s * 0.25));
+    }
+
     if (s > 0 || (broadArchitecture && fileScoreMap.size < MAX_EXCERPT_FILES)) {
       fileScoreMap.set(parsed.relativePath, (fileScoreMap.get(parsed.relativePath) || 0) + s);
       if (s > 0) recordFileReason(parsed.relativePath, 'lexical_match');
@@ -534,6 +590,45 @@ export async function retrieveRepositoryContext(session, question, options = {})
     .sort((a, b) => b[1] - a[1])
     .slice(0, MAX_EXCERPT_FILES)
     .map(([relPath]) => relPath);
+
+  const rawProfile = session?.profile || session?.analysis?.profile || null;
+  const shouldIncludeProfileDocs =
+    broadArchitecture ||
+    (candidateFilePaths.length === 0 && Boolean(rawProfile || discoveredFiles.length > 0));
+
+  if (shouldIncludeProfileDocs) {
+    const priorityDocs = [];
+    if (rawProfile?.readme?.path && !isExcludedContextPath(rawProfile.readme.path)) {
+      priorityDocs.push(rawProfile.readme.path);
+    }
+    for (const f of discoveredFiles) {
+      const base = path.posix.basename(f.relativePath).toLowerCase();
+      if (
+        !isExcludedContextPath(f.relativePath) &&
+        (base === 'readme.md' ||
+          base === 'package.json' ||
+          base === 'pyproject.toml' ||
+          base === 'manage.py')
+      ) {
+        const depth = f.relativePath.split('/').length;
+        if (depth <= 2) {
+          priorityDocs.push(f.relativePath);
+        }
+      }
+    }
+    for (const docPath of priorityDocs) {
+      if (!candidateFilePaths.includes(docPath) && candidateFilePaths.length < MAX_EXCERPT_FILES) {
+        candidateFilePaths.unshift(docPath);
+        recordFileReason(docPath, 'repository_profile');
+      } else if (candidateFilePaths.length >= MAX_EXCERPT_FILES && !candidateFilePaths.includes(docPath)) {
+        // Ensure README or root manifest gets included for general questions
+        if (/^readme\.md$/i.test(path.posix.basename(docPath))) {
+          candidateFilePaths[candidateFilePaths.length - 1] = docPath;
+          recordFileReason(docPath, 'repository_profile');
+        }
+      }
+    }
+  }
 
   const sourceExcerpts = [];
   const seenExcerpts = new Set();
@@ -566,18 +661,46 @@ export async function retrieveRepositoryContext(session, question, options = {})
     .filter((u) => !isExcludedContextPath(u.sourceFile || u.sourcePath || ''))
     .slice(0, 15);
 
-  const rawProfile = session?.profile || session?.analysis?.profile || null;
+  const topLevelDirs = Array.from(
+    new Set(
+      discoveredFiles
+        .map((f) => f.relativePath.split('/'))
+        .filter((parts) => parts.length > 1)
+        .map((parts) => parts[0])
+        .filter((d) => !isExcludedContextPath(`${d}/index.js`))
+    )
+  ).slice(0, 20);
+
   const profileSummary = rawProfile
     ? {
         projectName: rawProfile.projectName || null,
+        description: rawProfile.description || null,
         primaryLanguage: rawProfile.primaryLanguage || null,
-        frameworks: (rawProfile.frameworks || []).map((f) => f.name).slice(0, 8),
-        entryPoints: (rawProfile.entryPoints || []).slice(0, 5).map((e) => e.path),
-        readmeSummary: rawProfile.readme?.summary
-          ? rawProfile.readme.summary.slice(0, 400)
+        languages: (rawProfile.languages || []).slice(0, 10),
+        frameworks: (rawProfile.frameworks || []).map((f) => f.name).slice(0, 12),
+        tooling: (rawProfile.tooling || []).map((t) => t.name).slice(0, 10),
+        packageManagers: (rawProfile.packageManagers || []).slice(0, 4),
+        entryPoints: (rawProfile.entryPoints || []).slice(0, 8).map((e) => e.path),
+        applications: (rawProfile.applications || []).slice(0, 6).map((a) => ({
+          name: a.name,
+          path: a.path,
+          frameworks: a.frameworks || [],
+        })),
+        workspace: rawProfile.workspace
+          ? {
+              isMonorepo: Boolean(rawProfile.workspace.isMonorepo),
+              type: rawProfile.workspace.type || null,
+            }
           : null,
+        readmePath: rawProfile.readme?.path || null,
+        readmeSummary: rawProfile.readme?.summary
+          ? rawProfile.readme.summary.slice(0, 600)
+          : null,
+        topLevelDirs,
       }
-    : null;
+    : topLevelDirs.length > 0
+      ? { topLevelDirs }
+      : null;
 
   return {
     repository: {

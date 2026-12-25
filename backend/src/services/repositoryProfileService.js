@@ -43,6 +43,30 @@ const DEPENDENCY_CLASSIFIERS = [
   { name: 'axios', label: 'Axios', category: 'library' },
 ];
 
+const PYTHON_DEPENDENCY_CLASSIFIERS = [
+  { name: 'django', label: 'Django', category: 'framework' },
+  { name: 'djangorestframework', label: 'Django REST Framework', category: 'framework' },
+  { name: 'fastapi', label: 'FastAPI', category: 'framework' },
+  { name: 'flask', label: 'Flask', category: 'framework' },
+  { name: 'starlette', label: 'Starlette', category: 'framework' },
+  { name: 'strawberry-graphql', label: 'Strawberry GraphQL', category: 'library' },
+  { name: 'graphene-django', label: 'Graphene Django', category: 'library' },
+  { name: 'celery', label: 'Celery', category: 'library' },
+  { name: 'sqlalchemy', label: 'SQLAlchemy', category: 'library' },
+  { name: 'pydantic', label: 'Pydantic', category: 'library' },
+  { name: 'pytest', label: 'pytest', category: 'testing-tool' },
+  { name: 'ruff', label: 'Ruff', category: 'language-tooling' },
+  { name: 'mypy', label: 'mypy', category: 'language-tooling' },
+  { name: 'poetry', label: 'Poetry', category: 'build-tool' },
+  { name: 'uvicorn', label: 'Uvicorn', category: 'library' },
+  { name: 'gunicorn', label: 'Gunicorn', category: 'library' },
+  { name: 'redis', label: 'Redis', category: 'library' },
+  { name: 'psycopg', label: 'psycopg', category: 'library' },
+  { name: 'psycopg2', label: 'psycopg2', category: 'library' },
+  { name: 'psycopg2-binary', label: 'psycopg2', category: 'library' },
+  { name: 'algoliasearch', label: 'Algolia', category: 'library' },
+];
+
 const CONVENTION_ENTRY_FILES = new Set([
   'index.js',
   'index.ts',
@@ -56,6 +80,9 @@ const CONVENTION_ENTRY_FILES = new Set([
   'server.ts',
   'app.js',
   'app.ts',
+  'manage.py',
+  'wsgi.py',
+  'asgi.py',
 ]);
 
 function isWithinRoot(rootDir, relativePath) {
@@ -231,6 +258,150 @@ function classifyPackageDependencies(depsObj = {}, devDepsObj = {}) {
     dependencies: classified,
     frameworks: Array.from(frameworks.values()),
     tooling: Array.from(tooling.values()),
+  };
+}
+
+function parsePyprojectToml(content) {
+  const lines = String(content || '').split(/\r?\n/);
+  let currentSection = '';
+  let inArrayKey = null;
+  let arrayBuffer = '';
+  const sections = {};
+
+  const assignValue = (section, key, rawVal) => {
+    if (!sections[section]) sections[section] = {};
+    sections[section][key] = rawVal;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (inArrayKey) {
+      arrayBuffer += ` ${trimmed}`;
+      if (trimmed.includes(']')) {
+        assignValue(currentSection, inArrayKey, arrayBuffer);
+        inArrayKey = null;
+        arrayBuffer = '';
+      }
+      continue;
+    }
+
+    const sectionMatch = /^\[+([^\]]+)\]+$/.exec(trimmed);
+    if (sectionMatch) {
+      currentSection = sectionMatch[1].trim().toLowerCase();
+      if (!sections[currentSection]) sections[currentSection] = {};
+      continue;
+    }
+
+    const kvMatch = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(trimmed);
+    if (!kvMatch) continue;
+    const key = kvMatch[1].trim();
+    const val = kvMatch[2].trim();
+
+    if (val.startsWith('[') && !val.includes(']')) {
+      inArrayKey = key;
+      arrayBuffer = val;
+      continue;
+    }
+
+    assignValue(currentSection, key, val);
+  }
+
+  const stripQuotes = (s) => {
+    if (typeof s !== 'string') return null;
+    const cleaned = s.replace(/\s+#.*$/, '').trim();
+    const match = /^["']([\s\S]*)["']$/.exec(cleaned);
+    return match ? match[1].trim() : null;
+  };
+
+  const extractStringArray = (s) => {
+    if (typeof s !== 'string') return [];
+    const items = [];
+    const regex = /["']([^"']+)["']/g;
+    let m;
+    while ((m = regex.exec(s)) !== null) {
+      items.push(m[1].trim());
+    }
+    return items;
+  };
+
+  const normalizeDepName = (spec) => {
+    const m = /^([A-Za-z0-9_.-]+)/.exec(String(spec || '').trim());
+    return m ? m[1].toLowerCase().replace(/_/g, '-') : '';
+  };
+
+  const projectSec = sections.project || {};
+  const poetrySec = sections['tool.poetry'] || {};
+  const depNames = new Set();
+
+  for (const spec of extractStringArray(projectSec.dependencies)) {
+    const n = normalizeDepName(spec);
+    if (n) depNames.add(n);
+  }
+
+  for (const [secName, secData] of Object.entries(sections)) {
+    if (
+      secName === 'tool.poetry.dependencies' ||
+      secName === 'tool.poetry.dev-dependencies' ||
+      secName.startsWith('tool.poetry.group.') ||
+      secName === 'dependency-groups'
+    ) {
+      for (const [k, v] of Object.entries(secData)) {
+        if (secName === 'dependency-groups') {
+          for (const spec of extractStringArray(v)) {
+            const n = normalizeDepName(spec);
+            if (n) depNames.add(n);
+          }
+        } else if (k.toLowerCase() !== 'python') {
+          depNames.add(k.toLowerCase().replace(/_/g, '-'));
+        }
+      }
+    }
+  }
+
+  const scripts = [];
+  for (const [secName, secData] of Object.entries(sections)) {
+    if (secName === 'project.scripts' || secName === 'tool.poetry.scripts') {
+      for (const [name, rawCmd] of Object.entries(secData)) {
+        const cmd = stripQuotes(rawCmd) || String(rawCmd);
+        scripts.push({ name, command: cmd.slice(0, 200) });
+      }
+    }
+  }
+
+  const frameworks = [];
+  const tooling = [];
+  const dependencies = [];
+  for (const depName of depNames) {
+    const match = PYTHON_DEPENDENCY_CLASSIFIERS.find((c) => c.name === depName);
+    const category = match ? match.category : 'library';
+    if (match && category === 'framework') {
+      frameworks.push({ name: match.label, package: depName, scope: 'runtime' });
+    } else if (match && ['build-tool', 'language-tooling', 'testing-tool'].includes(category)) {
+      tooling.push({ name: match.label, package: depName, category, scope: 'dev' });
+    }
+    dependencies.push({ name: depName, version: '*', scope: 'runtime', category });
+  }
+
+  if (sections['tool.poetry'] || sections['tool.poetry.dependencies']) {
+    tooling.push({ name: 'Poetry', package: 'poetry', category: 'build-tool', scope: 'dev' });
+  }
+  if (sections['tool.uv']) {
+    tooling.push({ name: 'uv', package: 'uv', category: 'build-tool', scope: 'dev' });
+  }
+  if (sections['tool.ruff']) {
+    tooling.push({ name: 'Ruff', package: 'ruff', category: 'language-tooling', scope: 'dev' });
+  }
+
+  return {
+    name: stripQuotes(projectSec.name) || stripQuotes(poetrySec.name) || null,
+    version: stripQuotes(projectSec.version) || stripQuotes(poetrySec.version) || null,
+    description: stripQuotes(projectSec.description) || stripQuotes(poetrySec.description) || null,
+    frameworks,
+    tooling,
+    dependencies,
+    scripts,
   };
 }
 
@@ -591,13 +762,62 @@ export async function buildRepositoryProfile(session, analysisContext = {}) {
     }
   }
 
+  // 2b. Parse pyproject.toml files for Python / Django / FastAPI / Flask intelligence
+  const pyprojectPaths = discoveredFiles
+    .map((f) => f.relativePath)
+    .filter((p) => path.posix.basename(p).toLowerCase() === 'pyproject.toml' && !isExcludedPath(p))
+    .slice(0, 10);
+
+  const pythonManifests = [];
+  for (const relPath of pyprojectPaths) {
+    const read = await readSafeText(rootDir, relPath, MAX_MANIFEST_BYTES);
+    if (!read.ok) {
+      warnings.push(`Skipped ${relPath}: ${read.reason}`);
+      continue;
+    }
+    try {
+      const parsed = parsePyprojectToml(read.content);
+      pythonManifests.push({
+        path: relPath,
+        dir: path.posix.dirname(relPath),
+        ...parsed,
+      });
+      for (const fw of parsed.frameworks) frameworksMap.set(fw.name, fw);
+      for (const tl of parsed.tooling) toolingMap.set(tl.name, tl);
+      for (const dep of parsed.dependencies) {
+        if (allDependencies.length < MAX_DEPENDENCIES_SUMMARY) {
+          allDependencies.push(dep);
+        }
+      }
+      for (const s of parsed.scripts.slice(0, MAX_SCRIPTS_PER_PACKAGE)) {
+        scripts.push({
+          name: s.name,
+          command: s.command,
+          packageDir: path.posix.dirname(relPath),
+          manifestPath: relPath,
+        });
+      }
+    } catch {
+      warnings.push(`Could not parse ${relPath}`);
+    }
+  }
+
   // 3. Language summary from discovery
+  const NON_CODE_LANGUAGES = new Set([
+    'json',
+    'yaml',
+    'toml',
+    'markdown',
+    'html',
+    'css',
+    'scss',
+  ]);
   const langCounts = session?.discovery?.languages || {};
   const languages = Object.entries(langCounts)
     .sort(([, a], [, b]) => b - a)
     .map(([name, fileCount]) => ({ name, fileCount }));
   const primaryLanguage =
-    languages.find((l) => l.name === 'typescript' || l.name === 'javascript')?.name ||
+    languages.find((l) => !NON_CODE_LANGUAGES.has(l.name))?.name ||
     languages[0]?.name ||
     null;
 
@@ -721,18 +941,49 @@ export async function buildRepositoryProfile(session, analysisContext = {}) {
     scripts,
   });
 
+  const primaryPyManifest =
+    pythonManifests.find((m) => m.path === 'pyproject.toml') || pythonManifests[0] || null;
   const packageManagers = detectPackageManagers(rootEntryNames, rootManifest, warnings);
+  if (rootEntryNames.has('poetry.lock') && !packageManagers.includes('poetry')) {
+    packageManagers.push('poetry');
+  }
+  if (rootEntryNames.has('uv.lock') && !packageManagers.includes('uv')) {
+    packageManagers.push('uv');
+  }
+  if (rootEntryNames.has('pipfile.lock') && !packageManagers.includes('pipenv')) {
+    packageManagers.push('pipenv');
+  }
+
+  const hasManagePy = discoveredFiles.some(
+    (f) => path.posix.basename(f.relativePath).toLowerCase() === 'manage.py' && !isExcludedPath(f.relativePath)
+  );
+  if (hasManagePy) {
+    const manageEntry = discoveredFiles.find(
+      (f) => path.posix.basename(f.relativePath).toLowerCase() === 'manage.py' && !isExcludedPath(f.relativePath)
+    );
+    if (manageEntry && !entryPoints.some((e) => e.path === manageEntry.relativePath)) {
+      entryPoints.unshift({
+        path: manageEntry.relativePath,
+        confidence: 'convention',
+        exists: true,
+        reason: 'Standard Django management entry point (manage.py)',
+      });
+    }
+  }
 
   return {
     projectName:
       typeof rootManifest?.name === 'string' && rootManifest.name.trim()
         ? rootManifest.name.trim()
-        : session?.name || null,
-    version: typeof rootManifest?.version === 'string' ? rootManifest.version : null,
+        : primaryPyManifest?.name || session?.name || null,
+    version:
+      typeof rootManifest?.version === 'string'
+        ? rootManifest.version
+        : primaryPyManifest?.version || null,
     description:
       typeof rootManifest?.description === 'string' && rootManifest.description.trim()
         ? rootManifest.description.trim()
-        : null,
+        : primaryPyManifest?.description || null,
     primaryLanguage,
     languages,
     frameworks: Array.from(frameworksMap.values()),
@@ -751,10 +1002,18 @@ export async function buildRepositoryProfile(session, analysisContext = {}) {
     },
     readme,
     configurationFiles,
+    pythonManifests: pythonManifests.map((m) => ({
+      path: m.path,
+      dir: m.dir,
+      name: m.name,
+      version: m.version,
+      description: m.description,
+      frameworks: m.frameworks.map((f) => f.name),
+    })),
     warnings,
     meta: {
       generatedAt: new Date().toISOString(),
-      manifestCount: manifests.length,
+      manifestCount: manifests.length + pythonManifests.length,
       parsedFilesCount: Array.isArray(analysisContext.parsedFiles)
         ? analysisContext.parsedFiles.length
         : 0,

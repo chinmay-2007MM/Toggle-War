@@ -64,6 +64,20 @@ export async function createIngestionSession({ name, source, tempDirRoot, nowMs 
     cleaningUp: false,
     discovery: null,
     analysis: null,
+    analysisJob: {
+      status: 'idle',
+      phase: 'idle',
+      totalCodeFiles: 0,
+      analyzedFiles: 0,
+      pendingFiles: 0,
+      failedFiles: 0,
+      percent: 0,
+      startedAt: null,
+      updatedAt: null,
+      completedAt: null,
+      error: null,
+    },
+    analysisAbortController: null,
     profile: null,
     graph: null,
     parsedFiles: null,
@@ -214,6 +228,28 @@ export function getSessionReleaseExecutionById(id, executionId) {
     return null;
   }
   return session.releaseExecutions.get(executionId) || null;
+}
+
+export function updateAnalysisJob(id, patch) {
+  const session = sessions.get(id);
+  if (!session || session.cleaningUp) {
+    return null;
+  }
+  session.analysisJob = {
+    ...(session.analysisJob || {}),
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  touchSession(session);
+  return session.analysisJob;
+}
+
+export function getAnalysisJob(id) {
+  const session = getIngestionSession(id);
+  if (!session) {
+    return null;
+  }
+  return session.analysisJob || { status: 'idle', phase: 'idle', percent: 0 };
 }
 
 export function getIngestionSession(id, options = {}) {

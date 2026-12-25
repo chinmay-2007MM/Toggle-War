@@ -128,6 +128,8 @@ export async function ingestGithubRepository(repositoryUrl, deps = {}) {
       totalFiles: discovery.totalFiles,
       supportedFiles: discovery.supportedFiles,
       excludedFiles: discovery.excludedFiles,
+      excludedBreakdown: discovery.excludedBreakdown || null,
+      unsupportedExtensions: discovery.unsupportedExtensions || [],
       languages: discovery.languages,
     };
   } catch (err) {

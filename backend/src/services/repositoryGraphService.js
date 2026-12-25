@@ -7,16 +7,41 @@ import {
 } from './dependencyResolverService.js';
 import { resolveMountedRoutes } from './routeAnalysisService.js';
 import { buildRepositoryProfile } from './repositoryProfileService.js';
+import {
+  parsePythonSourceContent,
+  resolvePythonImportTarget,
+} from './pythonParserService.js';
 
 const JS_TS_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+const PYTHON_EXTENSIONS = new Set(['.py', '.pyi']);
+const YIELD_BATCH_SIZE = 25;
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    const err = new Error('Repository analysis was cancelled.');
+    err.code = 'ANALYSIS_CANCELLED';
+    err.statusCode = 499;
+    throw err;
+  }
+}
 
 /**
- * Analyzes an ingested repository session's discovered files and constructs
- * the deterministic Repository Knowledge Graph (nodes, edges, unresolved deps).
+ * Analyzes an ingested repository session's discovered files (JS/TS + Python)
+ * incrementally with optional progress callbacks and cancellation support.
  */
-export async function analyzeRepositorySession(session) {
+export async function analyzeRepositorySession(session, options = {}) {
+  const { onProgress = null, signal = null } = options;
   const discoveredFiles = session.discovery?.files || [];
   const discoveredFileSet = new Set(discoveredFiles.map((f) => f.relativePath));
+
+  const codeFiles = discoveredFiles.filter(
+    (f) => JS_TS_EXTENSIONS.has(f.extension) || PYTHON_EXTENSIONS.has(f.extension)
+  );
+  const totalCodeFiles = codeFiles.length;
 
   const nodesMap = new Map();
   const edgesMap = new Map();
@@ -36,6 +61,23 @@ export async function analyzeRepositorySession(session) {
     }
   };
 
+  const reportProgress = (phase, analyzedCount, extra = {}) => {
+    if (typeof onProgress === 'function') {
+      onProgress({
+        phase,
+        totalCodeFiles,
+        analyzedFiles: analyzedCount,
+        pendingFiles: Math.max(0, totalCodeFiles - analyzedCount),
+        failedFiles: failedFiles.length,
+        percent:
+          totalCodeFiles > 0
+            ? Math.min(100, Math.round((analyzedCount / totalCodeFiles) * 100))
+            : 100,
+        ...extra,
+      });
+    }
+  };
+
   // Root repository node
   const repoNodeId = `repo:${session.id}`;
   addNode({
@@ -48,14 +90,17 @@ export async function analyzeRepositorySession(session) {
     metadata: { source: session.source },
   });
 
-  // Parse all discovered JS/TS files using a single shared ts-morph Project
+  // Parse all discovered JS/TS and Python files incrementally
   const sharedAst = createSharedAstProject();
   let analyzedFilesCount = 0;
-  for (const fileInfo of discoveredFiles) {
-    if (!JS_TS_EXTENSIONS.has(fileInfo.extension)) {
-      continue;
-    }
+  let jsTsAnalyzedCount = 0;
+  let pythonAnalyzedCount = 0;
 
+  reportProgress('parsing', 0);
+
+  for (let idx = 0; idx < codeFiles.length; idx += 1) {
+    throwIfAborted(signal);
+    const fileInfo = codeFiles[idx];
     const fullPath = path.join(session.tempDir, fileInfo.relativePath);
     let content;
     try {
@@ -68,7 +113,11 @@ export async function analyzeRepositorySession(session) {
       continue;
     }
 
-    const parsed = sharedAst.parseSource(fileInfo.relativePath, content, fileInfo.extension);
+    const isPython = PYTHON_EXTENSIONS.has(fileInfo.extension);
+    const parsed = isPython
+      ? parsePythonSourceContent(fileInfo.relativePath, content, fileInfo.extension)
+      : sharedAst.parseSource(fileInfo.relativePath, content, fileInfo.extension);
+
     if (!parsed.ok) {
       failedFiles.push({
         relativePath: fileInfo.relativePath,
@@ -78,8 +127,18 @@ export async function analyzeRepositorySession(session) {
     }
 
     analyzedFilesCount += 1;
+    if (isPython) pythonAnalyzedCount += 1;
+    else jsTsAnalyzedCount += 1;
     parsedFiles.push(parsed);
+
+    if ((idx + 1) % YIELD_BATCH_SIZE === 0) {
+      reportProgress('parsing', idx + 1);
+      await yieldToEventLoop();
+    }
   }
+
+  throwIfAborted(signal);
+  reportProgress('profiling', totalCodeFiles);
 
   // Build profile and module-resolution context once per analysis
   let profile = null;
@@ -89,19 +148,69 @@ export async function analyzeRepositorySession(session) {
     profile = null;
   }
 
+  throwIfAborted(signal);
+  reportProgress('building_graph', totalCodeFiles);
+
+  const jsTsParsedFiles = parsedFiles.filter((pf) => !PYTHON_EXTENSIONS.has(pf.extension));
   const resolutionContext = await buildModuleResolutionContext({
     rootDir: session.tempDir,
     discoveredFileSet,
     profile,
   });
 
-  // Resolve mounted Express routes across all parsed files once
+  // Resolve mounted Express routes across JS/TS files once
   const mountedRoutesByFile = new Map();
-  for (const route of resolveMountedRoutes(parsedFiles, discoveredFileSet, resolutionContext)) {
+  for (const route of resolveMountedRoutes(jsTsParsedFiles, discoveredFileSet, resolutionContext)) {
     if (!mountedRoutesByFile.has(route.relativePath)) {
       mountedRoutesByFile.set(route.relativePath, []);
     }
     mountedRoutesByFile.get(route.relativePath).push(route);
+  }
+
+  // Also add Django URL patterns into mountedRoutesByFile (with simple include prefix composition)
+  const djangoIncludePrefixes = new Map(); // modulePath -> prefix
+  for (const pf of parsedFiles) {
+    if (!Array.isArray(pf.djangoUrls) || pf.djangoUrls.length === 0) continue;
+    for (const u of pf.djangoUrls) {
+      if (u.includeTarget) {
+        const resolvedInclude = resolvePythonImportTarget(
+          pf.relativePath,
+          u.includeTarget,
+          discoveredFileSet
+        );
+        if (resolvedInclude.resolutionStatus === 'resolved' && resolvedInclude.targetPath) {
+          djangoIncludePrefixes.set(
+            resolvedInclude.targetPath,
+            u.path.replace(/\/+$/, '')
+          );
+        }
+      }
+    }
+  }
+  for (const pf of parsedFiles) {
+    if (!Array.isArray(pf.djangoUrls) || pf.djangoUrls.length === 0) continue;
+    const prefix = djangoIncludePrefixes.get(pf.relativePath) || '';
+    const list = [];
+    for (const u of pf.djangoUrls) {
+      if (u.includeTarget) continue;
+      const localPath = u.path || '/';
+      const fullPath = `${prefix}${localPath.startsWith('/') ? localPath : `/${localPath}`}`.replace(/\/+/g, '/');
+      list.push({
+        method: u.method || 'ANY',
+        path: fullPath,
+        localPath,
+        prefix,
+        mountChain: prefix ? [{ prefix, source: 'django_include' }] : [],
+        handlerName: u.handlerName,
+        objectName: 'django.urls.path',
+        relativePath: pf.relativePath,
+        line: u.line,
+        resolutionStatus: 'resolved',
+      });
+    }
+    if (list.length > 0) {
+      mountedRoutesByFile.set(pf.relativePath, list);
+    }
   }
 
   // Index functions & components by name for static call/render resolution
@@ -309,15 +418,13 @@ export async function analyzeRepositorySession(session) {
       });
     }
 
-    // Imports & Dependencies (with alias/baseUrl/workspace resolution)
+    // Imports & Dependencies (JS/TS alias/baseUrl/workspace + Python module resolution)
     const resolvedLocalTargets = new Set();
+    const isPythonFile = PYTHON_EXTENSIONS.has(parsed.extension);
     for (const imp of parsed.imports) {
-      const resolved = resolveImportTarget(
-        relPath,
-        imp.source,
-        discoveredFileSet,
-        resolutionContext
-      );
+      const resolved = isPythonFile
+        ? resolvePythonImportTarget(relPath, imp.source, discoveredFileSet)
+        : resolveImportTarget(relPath, imp.source, discoveredFileSet, resolutionContext);
 
       if (resolved.resolutionStatus === 'resolved') {
         totalDependencies += 1;
@@ -415,10 +522,17 @@ export async function analyzeRepositorySession(session) {
     edges,
   };
 
+  const analysisStatus = failedFiles.length > 0 ? 'partial' : 'completed';
+
   const summary = {
     repositoryId: session.id,
+    status: analysisStatus,
     totalFiles: session.discovery?.totalFiles || discoveredFiles.length,
+    totalCodeFiles,
     analyzedFiles: analyzedFilesCount,
+    jsTsAnalyzedFiles: jsTsAnalyzedCount,
+    pythonAnalyzedFiles: pythonAnalyzedCount,
+    pendingFiles: Math.max(0, totalCodeFiles - analyzedFilesCount - failedFiles.length),
     failedFiles: failedFiles.length,
     functions: totalFunctions,
     classes: totalClasses,
@@ -429,6 +543,8 @@ export async function analyzeRepositorySession(session) {
     edges: edges.length,
     profile,
   };
+
+  reportProgress(analysisStatus, totalCodeFiles);
 
   return {
     summary,

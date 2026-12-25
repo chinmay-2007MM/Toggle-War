@@ -39,6 +39,21 @@ export async function analyzeRepository(repositoryId) {
   return response.data;
 }
 
+export async function startRepositoryAnalysis(repositoryId) {
+  const response = await apiClient.post(`/api/repos/${repositoryId}/analyze/start`);
+  return response.data;
+}
+
+export async function fetchAnalysisStatus(repositoryId) {
+  const response = await apiClient.get(`/api/repos/${repositoryId}/analyze/status`);
+  return response.data;
+}
+
+export async function cancelRepositoryAnalysis(repositoryId) {
+  const response = await apiClient.post(`/api/repos/${repositoryId}/analyze/cancel`);
+  return response.data;
+}
+
 export async function fetchRepositoryGraph(repositoryId) {
   const response = await apiClient.get(`/api/repos/${repositoryId}/graph`);
   return response.data;

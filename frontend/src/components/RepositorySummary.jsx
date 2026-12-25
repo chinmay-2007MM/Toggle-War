@@ -14,6 +14,9 @@ import {
 const LANGUAGE_COLORS = {
   javascript: 'bg-amber-400',
   typescript: 'bg-cyan-400',
+  python: 'bg-lime-400',
+  toml: 'bg-rose-400',
+  yaml: 'bg-indigo-400',
   json: 'bg-emerald-400',
   html: 'bg-orange-400',
   css: 'bg-sky-400',
@@ -21,12 +24,23 @@ const LANGUAGE_COLORS = {
   markdown: 'bg-violet-400',
 };
 
+const EXCLUSION_LABELS = {
+  excludedDirectory: 'Excluded dirs',
+  symlink: 'Symlinks',
+  sensitiveFile: 'Sensitive files',
+  binaryOrMedia: 'Binaries / media',
+  unsupportedLanguage: 'Unsupported ext',
+  oversizedFile: 'Oversized files',
+};
+
 export default function RepositorySummary({
   repository,
   analysis,
+  analysisJob,
   isAnalyzing,
   analysisError,
   onRunAnalysis,
+  onCancelAnalysis,
   onReset,
 }) {
   if (!repository) {
@@ -74,6 +88,15 @@ export default function RepositorySummary({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {isAnalyzing && onCancelAnalysis && (
+              <button
+                type="button"
+                onClick={onCancelAnalysis}
+                className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-2 font-mono text-xs text-rose-200 transition hover:bg-rose-500/20 cursor-pointer"
+              >
+                Cancel
+              </button>
+            )}
             <button
               type="button"
               onClick={onRunAnalysis}
@@ -83,12 +106,12 @@ export default function RepositorySummary({
               {isAnalyzing ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Parsing AST...
+                  Analyzing...
                 </>
               ) : (
                 <>
                   <Cpu className="h-3.5 w-3.5" />
-                  {analysis ? 'Re-Run AST Analysis' : 'Build Knowledge Graph'}
+                  {analysis ? 'Re-Run Analysis' : 'Build Knowledge Graph'}
                 </>
               )}
             </button>
@@ -101,6 +124,50 @@ export default function RepositorySummary({
             </button>
           </div>
         </div>
+
+        {(isAnalyzing || (analysisJob && analysisJob.status !== 'idle' && analysisJob.status !== 'completed')) && (
+          <div className="mt-5 rounded-2xl border border-cyan-400/20 bg-cyan-500/[0.04] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+              <div className="flex items-center gap-2 text-cyan-200">
+                {isAnalyzing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span className="uppercase">{analysisJob?.status || 'running'}</span>
+                {analysisJob?.phase && (
+                  <span className="text-zinc-400">· {analysisJob.phase}</span>
+                )}
+              </div>
+              <div className="text-zinc-400">
+                {analysisJob?.analyzedFiles || 0} / {analysisJob?.totalCodeFiles || 0} code files
+                {analysisJob?.pendingFiles > 0 ? ` (${analysisJob.pendingFiles} pending)` : ''}
+                {analysisJob?.failedFiles > 0 ? ` · ${analysisJob.failedFiles} failed` : ''}
+              </div>
+            </div>
+            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  analysisJob?.status === 'failed'
+                    ? 'bg-rose-400'
+                    : analysisJob?.status === 'partial'
+                      ? 'bg-amber-400'
+                      : 'bg-cyan-400'
+                }`}
+                style={{
+                  width: `${
+                    analysisJob?.totalCodeFiles > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            ((analysisJob.analyzedFiles || 0) / analysisJob.totalCodeFiles) * 100
+                          )
+                        )
+                      : isAnalyzing
+                        ? 15
+                        : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {analysisError && (
           <div className="mt-5 flex items-center gap-2.5 rounded-xl border border-rose-400/25 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
@@ -149,29 +216,64 @@ export default function RepositorySummary({
           </div>
         </div>
 
+        {/* Excluded File Breakdown */}
+        {repository.excludedBreakdown && (
+          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.06] bg-black/25 px-4 py-3 font-mono text-[11px]">
+            <span className="text-zinc-500 uppercase">Excluded breakdown:</span>
+            {Object.entries(repository.excludedBreakdown)
+              .filter(([, count]) => count > 0)
+              .map(([key, count]) => (
+                <span
+                  key={key}
+                  className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 text-zinc-300"
+                >
+                  {EXCLUSION_LABELS[key] || key}: <span className="text-white">{count}</span>
+                </span>
+              ))}
+            {Array.isArray(repository.unsupportedExtensions) &&
+              repository.unsupportedExtensions.length > 0 && (
+                <span className="ml-auto text-zinc-500">
+                  Top unsupported:{' '}
+                  {repository.unsupportedExtensions
+                    .slice(0, 5)
+                    .map((item) => `${item.extension || '(none)'} (${item.count})`)
+                    .join(', ')}
+                </span>
+              )}
+          </div>
+        )}
+
         {/* AST Analysis Metrics Strip */}
         {analysis && (
-          <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            {[
-              { label: 'Analyzed JS/TS', value: analysis.analyzedFiles },
-              { label: 'Functions', value: analysis.functions },
-              { label: 'Classes', value: analysis.classes },
-              { label: 'Components', value: analysis.components },
-              { label: 'API Routes', value: analysis.routes },
-              { label: 'Dependencies', value: analysis.dependencies },
-            ].map((stat) => (
-              <div
-                key={stat.label}
-                className="rounded-xl border border-white/[0.07] bg-black/30 px-4 py-3"
-              >
-                <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
-                  {stat.label}
-                </div>
-                <div className="mt-1 font-display text-xl font-semibold text-white">
-                  {stat.value}
-                </div>
+          <div className="mt-6">
+            {analysis.status === 'partial' && (
+              <div className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-3 py-1 font-mono text-[10px] text-amber-200 uppercase">
+                <AlertCircle className="h-3 w-3" />
+                Partial graph ({analysis.failedFilesCount || 0} file(s) failed to parse)
               </div>
-            ))}
+            )}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              {[
+                { label: 'Analyzed Files', value: analysis.analyzedFiles },
+                { label: 'Functions', value: analysis.functions },
+                { label: 'Classes', value: analysis.classes },
+                { label: 'Components', value: analysis.components },
+                { label: 'API Routes', value: analysis.routes },
+                { label: 'Dependencies', value: analysis.dependencies },
+              ].map((stat) => (
+                <div
+                  key={stat.label}
+                  className="rounded-xl border border-white/[0.07] bg-black/30 px-4 py-3"
+                >
+                  <div className="font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                    {stat.label}
+                  </div>
+                  <div className="mt-1 font-display text-xl font-semibold text-white">
+                    {stat.value}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

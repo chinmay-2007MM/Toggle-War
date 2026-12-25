@@ -8,6 +8,7 @@ import { readSessionSourceFile } from '../services/repositoryFileService.js';
 import {
   beginSessionOperation,
   endSessionOperation,
+  getAnalysisJob,
   getIngestionSession,
   getSessionImpactAnalyses,
   getSessionImpactAnalysisById,
@@ -16,6 +17,7 @@ import {
   saveAnalysisToSession,
   saveImpactAnalysisToSession,
   saveTraceToSession,
+  updateAnalysisJob,
 } from '../services/sessionStore.js';
 
 export async function handleGithubIngest(req, res, next) {
@@ -61,6 +63,17 @@ export async function handleAnalyzeRepository(req, res, next) {
   try {
     const result = await analyzeRepositorySession(session);
     saveAnalysisToSession(repositoryId, result);
+    updateAnalysisJob(repositoryId, {
+      status: result.summary.status || 'completed',
+      phase: result.summary.status || 'completed',
+      totalCodeFiles: result.summary.totalCodeFiles ?? result.summary.analyzedFiles,
+      analyzedFiles: result.summary.analyzedFiles,
+      pendingFiles: result.summary.pendingFiles ?? 0,
+      failedFiles: result.summary.failedFiles,
+      percent: 100,
+      completedAt: new Date().toISOString(),
+      error: null,
+    });
 
     res.status(200).json({
       success: true,
@@ -71,6 +84,163 @@ export async function handleAnalyzeRepository(req, res, next) {
   } finally {
     endSessionOperation(repositoryId);
   }
+}
+
+export function handleStartRepositoryAnalysis(req, res) {
+  const { repositoryId } = req.params;
+  const session = beginSessionOperation(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
+  if (session.analysisJob?.status === 'running' || session.analysisJob?.status === 'queued') {
+    endSessionOperation(repositoryId);
+    res.status(202).json({
+      success: true,
+      alreadyRunning: true,
+      analysisJob: session.analysisJob,
+    });
+    return;
+  }
+
+  const abortController = new AbortController();
+  session.analysisAbortController = abortController;
+  const startedAt = new Date().toISOString();
+
+  const initialJob = updateAnalysisJob(repositoryId, {
+    status: 'queued',
+    phase: 'queued',
+    totalCodeFiles: 0,
+    analyzedFiles: 0,
+    pendingFiles: 0,
+    failedFiles: 0,
+    percent: 0,
+    startedAt,
+    completedAt: null,
+    error: null,
+  });
+
+  // Launch bounded incremental analysis in background while holding the active-operation guard
+  setImmediate(async () => {
+    try {
+      updateAnalysisJob(repositoryId, { status: 'running', phase: 'parsing' });
+      const result = await analyzeRepositorySession(session, {
+        signal: abortController.signal,
+        onProgress: (progress) => {
+          updateAnalysisJob(repositoryId, {
+            status: 'running',
+            ...progress,
+          });
+        },
+      });
+      saveAnalysisToSession(repositoryId, result);
+      updateAnalysisJob(repositoryId, {
+        status: result.summary.status || 'completed',
+        phase: result.summary.status || 'completed',
+        totalCodeFiles: result.summary.totalCodeFiles ?? result.summary.analyzedFiles,
+        analyzedFiles: result.summary.analyzedFiles,
+        pendingFiles: result.summary.pendingFiles ?? 0,
+        failedFiles: result.summary.failedFiles,
+        percent: 100,
+        completedAt: new Date().toISOString(),
+        error: null,
+      });
+    } catch (err) {
+      if (err?.code === 'ANALYSIS_CANCELLED') {
+        updateAnalysisJob(repositoryId, {
+          status: 'cancelled',
+          phase: 'cancelled',
+          completedAt: new Date().toISOString(),
+          error: 'Analysis cancelled by user.',
+        });
+      } else {
+        updateAnalysisJob(repositoryId, {
+          status: 'failed',
+          phase: 'failed',
+          completedAt: new Date().toISOString(),
+          error: err?.message || 'Repository analysis failed.',
+        });
+      }
+    } finally {
+      if (session.analysisAbortController === abortController) {
+        session.analysisAbortController = null;
+      }
+      endSessionOperation(repositoryId);
+    }
+  });
+
+  res.status(202).json({
+    success: true,
+    repositoryId,
+    analysisJob: initialJob,
+  });
+}
+
+export function handleGetAnalysisStatus(req, res) {
+  const { repositoryId } = req.params;
+  const session = getIngestionSession(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
+  const job = getAnalysisJob(repositoryId);
+  res.status(200).json({
+    success: true,
+    repositoryId,
+    analysisJob: job,
+    hasCompletedAnalysis: Boolean(session.graph && session.analysis),
+    analysis:
+      job.status === 'completed' || job.status === 'partial'
+        ? session.analysis
+        : null,
+  });
+}
+
+export function handleCancelRepositoryAnalysis(req, res) {
+  const { repositoryId } = req.params;
+  const session = getIngestionSession(repositoryId);
+
+  if (!session) {
+    res.status(404).json({
+      success: false,
+      error: 'Repository session not found or expired.',
+      code: 'SESSION_NOT_FOUND',
+    });
+    return;
+  }
+
+  if (session.analysisAbortController) {
+    session.analysisAbortController.abort();
+    updateAnalysisJob(repositoryId, {
+      status: 'cancelled',
+      phase: 'cancelling',
+      error: 'Cancellation requested.',
+    });
+    res.status(200).json({
+      success: true,
+      cancelled: true,
+      analysisJob: session.analysisJob,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    success: true,
+    cancelled: false,
+    analysisJob: session.analysisJob,
+  });
 }
 
 export function handleGetRepositoryGraph(req, res, next) {

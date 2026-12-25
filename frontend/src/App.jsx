@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import ShaderBackground from './components/ShaderBackground';
 import Navbar from './components/Navbar';
 import LandingPage from './components/LandingPage';
@@ -14,9 +14,11 @@ import FeatureReleaseCenter from './components/release/FeatureReleaseCenter';
 import AboutPage from './components/AboutPage';
 import Footer from './components/Footer';
 import {
-  analyzeRepository,
+  cancelRepositoryAnalysis,
+  fetchAnalysisStatus,
   fetchHealthStatus,
   fetchRepositoryGraph,
+  startRepositoryAnalysis,
 } from './services/api';
 
 const VALID_PAGES = new Set(['landing', 'workspace', 'release', 'about']);
@@ -33,10 +35,21 @@ export default function App() {
   const [ingestedRepo, setIngestedRepo] = useState(null);
   const [analysis, setAnalysis] = useState(null);
   const [graph, setGraph] = useState(null);
+  const [analysisJob, setAnalysisJob] = useState(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState('');
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState('architecture');
   const [codeViewerTarget, setCodeViewerTarget] = useState(null);
+  const pollTimerRef = useRef(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopPolling(), [stopPolling]);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -74,43 +87,106 @@ export default function App() {
     }
   }, []);
 
+  const pollAnalysis = useCallback(
+    async (repositoryId) => {
+      try {
+        const statusRes = await fetchAnalysisStatus(repositoryId);
+        const job = statusRes?.analysisJob || null;
+        setAnalysisJob(job);
+
+        if (job?.status === 'completed' || job?.status === 'partial') {
+          if (statusRes.analysis) {
+            setAnalysis(statusRes.analysis);
+          }
+          const graphRes = await fetchRepositoryGraph(repositoryId);
+          setGraph(graphRes.graph);
+          setIsAnalyzing(false);
+          stopPolling();
+          return;
+        }
+
+        if (job?.status === 'failed' || job?.status === 'cancelled') {
+          setAnalysisError(
+            job.error ||
+              (job.status === 'cancelled'
+                ? 'Analysis was cancelled. Any previously completed graph is preserved.'
+                : 'Analysis failed.')
+          );
+          setIsAnalyzing(false);
+          stopPolling();
+          return;
+        }
+
+        pollTimerRef.current = setTimeout(() => {
+          pollAnalysis(repositoryId);
+        }, 1200);
+      } catch (err) {
+        setAnalysisError(
+          err?.response?.data?.error || err?.message || 'Unable to fetch analysis progress.'
+        );
+        setIsAnalyzing(false);
+        stopPolling();
+      }
+    },
+    [stopPolling]
+  );
+
   const runAstAnalysis = useCallback(
     async (repository) => {
       const targetRepo = repository || ingestedRepo;
       if (!targetRepo?.id) return;
 
+      stopPolling();
       setIsAnalyzing(true);
       setAnalysisError('');
       try {
-        const analyzeRes = await analyzeRepository(targetRepo.id);
-        setAnalysis(analyzeRes.analysis);
-
-        const graphRes = await fetchRepositoryGraph(targetRepo.id);
-        setGraph(graphRes.graph);
+        const startRes = await startRepositoryAnalysis(targetRepo.id);
+        setAnalysisJob(startRes?.analysisJob || null);
+        pollTimerRef.current = setTimeout(() => {
+          pollAnalysis(targetRepo.id);
+        }, 400);
       } catch (err) {
         setAnalysisError(
-          err?.response?.data?.error || err?.message || 'AST analysis failed.'
+          err?.response?.data?.error || err?.message || 'Unable to start AST analysis.'
         );
-      } finally {
         setIsAnalyzing(false);
       }
     },
-    [ingestedRepo]
+    [ingestedRepo, pollAnalysis, stopPolling]
   );
 
+  const cancelAstAnalysis = useCallback(async () => {
+    if (!ingestedRepo?.id) return;
+    try {
+      const res = await cancelRepositoryAnalysis(ingestedRepo.id);
+      if (res?.analysisJob) setAnalysisJob(res.analysisJob);
+      setAnalysisError('Cancellation requested. Previously completed results are preserved.');
+    } catch (err) {
+      setAnalysisError(err?.response?.data?.error || err?.message || 'Failed to cancel analysis.');
+    } finally {
+      setIsAnalyzing(false);
+      stopPolling();
+    }
+  }, [ingestedRepo, stopPolling]);
+
   const handleRepositoryIngested = (repo) => {
+    stopPolling();
     setIngestedRepo(repo);
     setAnalysis(null);
     setGraph(null);
+    setAnalysisJob(null);
     setAnalysisError('');
     setActiveWorkspaceTab('architecture');
     runAstAnalysis(repo);
   };
 
   const handleReset = () => {
+    stopPolling();
     setIngestedRepo(null);
     setAnalysis(null);
     setGraph(null);
+    setAnalysisJob(null);
+    setIsAnalyzing(false);
     setAnalysisError('');
     setCodeViewerTarget(null);
   };
@@ -139,9 +215,11 @@ export default function App() {
             <RepositorySummary
               repository={ingestedRepo}
               analysis={analysis}
+              analysisJob={analysisJob}
               isAnalyzing={isAnalyzing}
               analysisError={analysisError}
               onRunAnalysis={() => runAstAnalysis(ingestedRepo)}
+              onCancelAnalysis={cancelAstAnalysis}
               onReset={handleReset}
             />
 

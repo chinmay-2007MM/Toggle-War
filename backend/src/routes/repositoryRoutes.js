@@ -3,7 +3,9 @@ import multer from 'multer';
 import { env } from '../config/env.js';
 import {
   handleAnalyzeRepository,
+  handleCancelRepositoryAnalysis,
   handleGenerateChangePlan,
+  handleGetAnalysisStatus,
   handleGetFileContent,
   handleGetImpactAnalysisById,
   handleGetRepositoryAnalysis,
@@ -13,6 +15,7 @@ import {
   handleImpactAnalysis,
   handleListImpactAnalyses,
   handleListTraces,
+  handleStartRepositoryAnalysis,
   handleTraceRepository,
   handleZipIngest,
 } from '../controllers/repositoryController.js';
@@ -36,6 +39,9 @@ export function createRepositoryRouter(options = {}) {
   router.post('/ingest/github', ingestionLimiter, handleGithubIngest);
   router.post('/ingest/zip', ingestionLimiter, upload.single('file'), handleZipIngest);
   router.post('/:repositoryId/analyze', aiLimiter, handleAnalyzeRepository);
+  router.post('/:repositoryId/analyze/start', aiLimiter, handleStartRepositoryAnalysis);
+  router.get('/:repositoryId/analyze/status', generalLimiter, handleGetAnalysisStatus);
+  router.post('/:repositoryId/analyze/cancel', generalLimiter, handleCancelRepositoryAnalysis);
   router.get('/:repositoryId/graph', generalLimiter, handleGetRepositoryGraph);
   router.get('/:repositoryId/analysis', generalLimiter, handleGetRepositoryAnalysis);
   router.get('/:repositoryId/files/content', generalLimiter, handleGetFileContent);

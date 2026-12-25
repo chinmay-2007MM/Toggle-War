@@ -154,6 +154,8 @@ export async function ingestZipRepository(file, limits = {}, deps = {}) {
       totalFiles: discovery.totalFiles,
       supportedFiles: discovery.supportedFiles,
       excludedFiles: discovery.excludedFiles,
+      excludedBreakdown: discovery.excludedBreakdown || null,
+      unsupportedExtensions: discovery.unsupportedExtensions || [],
       languages: discovery.languages,
     };
   } catch (err) {

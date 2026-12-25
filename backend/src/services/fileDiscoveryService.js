@@ -12,6 +12,7 @@ import {
 /**
  * Recursively discovers supported source files in rootDir while excluding
  * sensitive files, build/cache directories, binaries, and oversized files.
+ * Categorizes every exclusion reason so unsupported languages are never silently ignored.
  */
 export async function discoverRepositoryFiles(rootDir, options = {}) {
   const maxFiles = options.maxFiles ?? env.ingestion.maxDiscoveredFiles;
@@ -20,6 +21,17 @@ export async function discoverRepositoryFiles(rootDir, options = {}) {
   let totalFiles = 0;
   let supportedFiles = 0;
   let excludedFiles = 0;
+  let excludedDirectories = 0;
+  let excludedSymlinks = 0;
+  const excludedBreakdown = {
+    excludedDirectory: 0,
+    symlink: 0,
+    sensitiveFile: 0,
+    binaryOrMedia: 0,
+    unsupportedLanguage: 0,
+    oversizedFile: 0,
+  };
+  const unsupportedExtCounts = {};
   const languages = {};
   const files = [];
 
@@ -28,7 +40,8 @@ export async function discoverRepositoryFiles(rootDir, options = {}) {
 
     for (const entry of entries) {
       if (entry.isSymbolicLink()) {
-        excludedFiles += 1;
+        excludedSymlinks += 1;
+        excludedBreakdown.symlink += 1;
         continue;
       }
 
@@ -36,7 +49,8 @@ export async function discoverRepositoryFiles(rootDir, options = {}) {
 
       if (entry.isDirectory()) {
         if (isExcludedDirectory(entry.name)) {
-          excludedFiles += 1;
+          excludedDirectories += 1;
+          excludedBreakdown.excludedDirectory += 1;
           continue;
         }
         await walk(fullPath);
@@ -56,20 +70,31 @@ export async function discoverRepositoryFiles(rootDir, options = {}) {
         );
       }
 
-      if (isSensitiveFile(entry.name) || isBinaryOrMediaFile(entry.name)) {
+      if (isSensitiveFile(entry.name)) {
         excludedFiles += 1;
+        excludedBreakdown.sensitiveFile += 1;
+        continue;
+      }
+
+      if (isBinaryOrMediaFile(entry.name)) {
+        excludedFiles += 1;
+        excludedBreakdown.binaryOrMedia += 1;
         continue;
       }
 
       const classification = classifySupportedFile(entry.name);
       if (!classification) {
         excludedFiles += 1;
+        excludedBreakdown.unsupportedLanguage += 1;
+        const ext = path.extname(entry.name).toLowerCase() || '(no extension)';
+        unsupportedExtCounts[ext] = (unsupportedExtCounts[ext] || 0) + 1;
         continue;
       }
 
       const stat = await fs.stat(fullPath);
       if (stat.size > maxFileSizeBytes) {
         excludedFiles += 1;
+        excludedBreakdown.oversizedFile += 1;
         continue;
       }
 
@@ -88,10 +113,19 @@ export async function discoverRepositoryFiles(rootDir, options = {}) {
 
   await walk(rootDir);
 
+  const unsupportedExtensions = Object.entries(unsupportedExtCounts)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, 10)
+    .map(([extension, count]) => ({ extension, count }));
+
   return {
     totalFiles,
     supportedFiles,
     excludedFiles,
+    excludedDirectories,
+    excludedSymlinks,
+    excludedBreakdown,
+    unsupportedExtensions,
     languages,
     files,
   };

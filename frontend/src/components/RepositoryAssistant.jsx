@@ -83,6 +83,8 @@ export default function RepositoryAssistant({
             ? data.followUpSuggestions
             : [],
           model: data.model || null,
+          fallbackUsed: Boolean(data.fallbackUsed),
+          providerDiagnostic: data.providerDiagnostic || null,
           reusedTracesCount: data.reusedTracesCount || 0,
         },
       ]);
@@ -211,10 +213,16 @@ export default function RepositoryAssistant({
                         </span>
                       )}
                     </div>
-                    {msg.model && (
-                      <span className="font-mono text-[10px] text-zinc-500">
-                        {msg.model}
+                    {msg.fallbackUsed ? (
+                      <span className="rounded-md border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+                        Deterministic fallback{msg.providerDiagnostic ? ` · ${msg.providerDiagnostic}` : ''}
                       </span>
+                    ) : (
+                      msg.model && (
+                        <span className="font-mono text-[10px] text-zinc-500">
+                          {msg.model}
+                        </span>
+                      )
                     )}
                   </div>
 

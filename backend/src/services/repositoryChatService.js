@@ -63,6 +63,7 @@ function buildCompactPrompt(context, question, recentHistory = []) {
             totalDependencies: context.repository.summary.totalDependencies,
           }
         : null,
+      profile: context.repository.profile || null,
       sampleFiles: context.repository.files.slice(0, 35),
     },
     matchedGraphNodes: context.matchedNodes,
@@ -216,6 +217,110 @@ function validateAndSanitizeModelOutput(rawText, context) {
   };
 }
 
+function buildDeterministicChatFallback(context, question, providerError) {
+  const profile = context.repository?.profile || {};
+  const summary = context.repository?.summary || {};
+  const evidence = [];
+  const filesReferencedSet = new Set();
+
+  const lines = [];
+  const name = profile.projectName || context.repository?.name || 'this repository';
+  lines.push(`**${name}** (deterministic evidence summary — AI model unavailable):`);
+
+  if (profile.description) {
+    lines.push(`\n${profile.description}`);
+  }
+  if (profile.readmeSummary) {
+    lines.push(`\n**From documentation:** ${profile.readmeSummary}`);
+    if (profile.readmePath) {
+      filesReferencedSet.add(profile.readmePath);
+      evidence.push({
+        filePath: profile.readmePath,
+        lineStart: 1,
+        lineEnd: 25,
+        description: 'README overview describing project purpose and structure.',
+      });
+    }
+  }
+
+  if (Array.isArray(profile.languages) && profile.languages.length > 0) {
+    const langText = profile.languages
+      .slice(0, 6)
+      .map((l) => `${l.name} (${l.fileCount})`)
+      .join(', ');
+    lines.push(`\n**Languages:** ${langText}.`);
+  } else if (profile.primaryLanguage) {
+    lines.push(`\n**Primary language:** ${profile.primaryLanguage}.`);
+  }
+
+  if (Array.isArray(profile.frameworks) && profile.frameworks.length > 0) {
+    lines.push(`**Detected frameworks:** ${profile.frameworks.join(', ')}.`);
+  }
+
+  if (Array.isArray(profile.topLevelDirs) && profile.topLevelDirs.length > 0) {
+    lines.push(`**Top-level structure:** ${profile.topLevelDirs.slice(0, 12).join(', ')}.`);
+  }
+
+  if (Array.isArray(profile.entryPoints) && profile.entryPoints.length > 0) {
+    lines.push(`**Entry points:** ${profile.entryPoints.slice(0, 5).join(', ')}.`);
+    for (const ep of profile.entryPoints.slice(0, 2)) {
+      filesReferencedSet.add(ep);
+    }
+  }
+
+  if (summary.analyzedFiles || summary.totalRoutes || summary.totalFunctions) {
+    lines.push(
+      `\n**Analyzed graph:** ${summary.analyzedFiles || 0} files analyzed, ${summary.totalFunctions || 0} functions, ${summary.totalClasses || 0} classes, ${summary.totalComponents || 0} components, ${summary.totalRoutes || 0} routes, ${summary.totalDependencies || 0} resolved dependencies.`
+    );
+  }
+
+  for (const excerpt of (context.sourceExcerpts || []).slice(0, 4)) {
+    if (!excerpt?.filePath || filesReferencedSet.has(excerpt.filePath)) continue;
+    filesReferencedSet.add(excerpt.filePath);
+    evidence.push({
+      filePath: excerpt.filePath,
+      lineStart: excerpt.lineStart || 1,
+      lineEnd: excerpt.lineEnd || excerpt.lineStart || 1,
+      description: `Retrieved source excerpt matching "${String(question || '').slice(0, 80)}".`,
+    });
+  }
+
+  for (const node of (context.matchedNodes || []).slice(0, 4)) {
+    if (node.relativePath && !filesReferencedSet.has(node.relativePath) && evidence.length < 5) {
+      filesReferencedSet.add(node.relativePath);
+      evidence.push({
+        filePath: node.relativePath,
+        lineStart: node.startLine || 1,
+        lineEnd: node.endLine || node.startLine || 1,
+        description: `Graph node (${node.type}): ${node.label}.`,
+      });
+    }
+  }
+
+  const diagnosticCode =
+    providerError?.code ||
+    (providerError?.name ? String(providerError.name).toUpperCase() : 'GEMINI_UNAVAILABLE');
+
+  return {
+    answer: lines.join('\n'),
+    evidence,
+    filesReferenced: Array.from(filesReferencedSet),
+    confidence: evidence.length > 0 || profile.readmeSummary || profile.frameworks?.length ? 'medium' : 'low',
+    limitations: [
+      `Gemini AI synthesis is currently unavailable (${diagnosticCode}); showing deterministic evidence retrieved from repository metadata and graph analysis.`,
+    ],
+    followUpSuggestions: [
+      'Explain the architecture of this repository.',
+      'Which routes and entrypoints exist in this codebase?',
+    ],
+    model: null,
+    aiAvailable: false,
+    fallbackUsed: true,
+    providerDiagnostic: diagnosticCode,
+    reusedTracesCount: context.matchingTraces?.length || 0,
+  };
+}
+
 /**
  * Answers a developer's natural-language question about an analyzed repository session
  * using deterministic graph/trace/excerpt retrieval and Gemini explanation.
@@ -244,11 +349,20 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
 
   const context = await retrieveRepositoryContext(session, trimmedQuestion);
 
+  const hasProfileEvidence = Boolean(
+    context.repository?.profile?.readmeSummary ||
+      context.repository?.profile?.description ||
+      context.repository?.profile?.frameworks?.length ||
+      context.repository?.profile?.languages?.length ||
+      context.repository?.profile?.topLevelDirs?.length
+  );
+
   const hasAnyEvidence =
     context.matchedNodes.length > 0 ||
     context.sourceExcerpts.length > 0 ||
     context.matchingTraces.length > 0 ||
-    context.matchingImpacts.length > 0;
+    context.matchingImpacts.length > 0 ||
+    hasProfileEvidence;
 
   if (!hasAnyEvidence) {
     return {
@@ -265,6 +379,9 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
         'Which routes and entrypoints exist in this codebase?',
       ],
       model: null,
+      aiAvailable: true,
+      fallbackUsed: false,
+      providerDiagnostic: null,
       reusedTracesCount: 0,
     };
   }
@@ -274,13 +391,26 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
   }
 
   const userPrompt = buildCompactPrompt(context, trimmedQuestion, session.chatHistory);
-  const llmResult = await generateGeminiText(
-    {
-      systemInstruction: SYSTEM_INSTRUCTION,
-      userPrompt,
-    },
-    deps.geminiDeps || {}
-  );
+  let llmResult;
+  try {
+    llmResult = await generateGeminiText(
+      {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        userPrompt,
+      },
+      deps.geminiDeps || {}
+    );
+  } catch (err) {
+    const fallback = buildDeterministicChatFallback(context, trimmedQuestion, err);
+    session.chatHistory.push(
+      { role: 'user', text: trimmedQuestion, timestamp: new Date().toISOString() },
+      { role: 'assistant', text: fallback.answer, timestamp: new Date().toISOString() }
+    );
+    if (session.chatHistory.length > MAX_CHAT_HISTORY_ITEMS) {
+      session.chatHistory = session.chatHistory.slice(-MAX_CHAT_HISTORY_ITEMS);
+    }
+    return fallback;
+  }
 
   const validated = validateAndSanitizeModelOutput(llmResult.text, context);
 
@@ -296,6 +426,9 @@ export async function askRepositoryAssistant(session, question, deps = {}) {
   return {
     ...validated,
     model: llmResult.model,
+    aiAvailable: true,
+    fallbackUsed: false,
+    providerDiagnostic: null,
     reusedTracesCount: context.matchingTraces.length,
   };
 }
