@@ -160,18 +160,26 @@ export const CATEGORY_TO_SIGNAL_ROLES = {
 };
 
 const FOLLOW_UP_PATTERNS = [
-  /^\s*(?:can you\s+)?explain\s+(?:that|this|it)\s+(?:more\s+)?(?:simply|simply please|in simple terms|easier|again)/i,
+  /^\s*(?:can you\s+)?explain\s+(?:that|this|it)\s+(?:more\s+)?(?:simply|in\s+simpler?\s+terms?|easier|again|clearly)/i,
   /^\s*(?:simpler|more simply|eli5|in plain english|too complex)/i,
   /^\s*why\s+is\s+(?:that|this|it)\s+(?:necessary|needed|important|used)/i,
-  /^\s*what\s+happens\s+(?:after\s+(?:this|that)|next)/i,
-  /^\s*(?:can you\s+)?show\s+(?:me\s+)?an?\s+example/i,
+  /^\s*what\s+happens\s+(?:after\s+(?:this|that|[a-z]+\s+succeeds?)|next)/i,
+  /^\s*(?:can you\s+)?show\s+(?:me\s+)?(?:an?\s+example|the\s+(?:relevant\s+)?(?:code|implementation|file|files))/i,
+  /^\s*what\s+does\s+the\s+(?:[a-z]+\s+)?(?:module|file|class|function|service|component|previous\s+one)\s+do/i,
   /^\s*how\s+does\s+(?:this|that|it)\s+connect\s+to\s+(?:the\s+)?previous/i,
   /^\s*(?:tell me more|go deeper|elaborate|expand on (?:that|this)|continue)/i,
   /^\s*and\s+(?:what about|how about|why|then)/i,
 ];
 
+const WANTS_CODE_EVIDENCE_PATTERNS = [
+  /\bshow\s+(?:me\s+)?(?:the\s+)?(?:relevant\s+)?(?:code|implementation|file|files|snippet|source)\b/i,
+  /\bwhere\s+(?:is|are)\b/i,
+  /\bwhich\s+(?:file|files|line|lines)\b/i,
+  /\b(?:file\s+path|line\s+number|cite|citation|source\s+code|implementation\s+details?)\b/i,
+];
+
 const GENERAL_CONCEPT_PATTERNS = [
-  /^\s*what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?([a-z0-9\s/-]{2,40})\??\s*$/i,
+  /^\s*what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?[a-z0-9\s/_-]{2,60}(?:\s+in\s+[a-z0-9.#+\s_-]{2,30})?\s*\?/i,
   /^\s*explain\s+(?:a\s+|an\s+|the\s+)?(?:rest\s+api|graphql|middleware|dependency\s+injection|docker|jwt|oauth|cors|csrf|sql|nosql|orm|mvc|ci\/cd|caching|redis|async\/await|closures?|promises?|webhooks?|microservices?)/i,
   /^\s*what\s+is\s+the\s+difference\s+between\b/i,
 ];
@@ -245,6 +253,7 @@ export function classifyQuestion(question, conversationMemory = null) {
   );
 
   const isFollowUp = hasHistory && FOLLOW_UP_PATTERNS.some((re) => re.test(text));
+  const wantsCodeEvidence = WANTS_CODE_EVIDENCE_PATTERNS.some((re) => re.test(text));
   const hasRepoAnchor =
     REPO_ANCHOR_PATTERNS.some((re) => re.test(text)) ||
     categories.some((c) =>
@@ -260,6 +269,10 @@ export function classifyQuestion(question, conversationMemory = null) {
     GENERAL_CONCEPT_PATTERNS.some((re) => re.test(text)) &&
     !categories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW);
 
+  // Extract explicit technology named in a general concept question (e.g. "middleware in Express")
+  const techInConceptMatch = /\bin\s+(express|django|fastapi|flask|react|next\.?js|node\.?js|spring|rails|laravel|graphql|python|javascript|typescript)\b/i.exec(text);
+  const requestedTechnology = techInConceptMatch ? techInConceptMatch[1] : null;
+
   let queryMode = QUERY_MODES.REPOSITORY_SPECIFIC;
   if (isFollowUp) {
     queryMode = QUERY_MODES.FOLLOW_UP;
@@ -271,28 +284,36 @@ export function classifyQuestion(question, conversationMemory = null) {
     queryMode = QUERY_MODES.MIXED;
   }
 
+  // Inherit active topic category on follow-ups so unrelated keywords never hijack the topic
+  const effectiveCategories =
+    isFollowUp && conversationMemory?.lastCategory && categories.length === 1 && categories[0] === QUESTION_CATEGORIES.SYMBOL_OR_BUG
+      ? [conversationMemory.lastCategory]
+      : categories;
+
   const preferredRoles = new Set();
-  for (const cat of categories) {
+  for (const cat of effectiveCategories) {
     for (const role of CATEGORY_TO_SIGNAL_ROLES[cat] || []) {
       preferredRoles.add(role);
     }
   }
 
-  const explanationLevel = inferExplanationLevel(text, categories, conversationMemory);
+  const explanationLevel = inferExplanationLevel(text, effectiveCategories, conversationMemory);
 
   return {
-    categories,
-    primaryCategory: categories[0],
+    categories: effectiveCategories,
+    primaryCategory: effectiveCategories[0],
     preferredRoles: Array.from(preferredRoles),
     queryMode,
     explanationLevel,
+    requestedTechnology,
+    wantsCodeEvidence,
     isFollowUp,
     referencesPrevious: isFollowUp,
     needsRepositoryRetrieval: queryMode !== QUERY_MODES.GENERAL_KNOWLEDGE,
-    isGeneralOverview: categories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW),
+    isGeneralOverview: effectiveCategories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW),
     isArchitectural:
       queryMode !== QUERY_MODES.GENERAL_KNOWLEDGE &&
-      categories.some((c) => c !== QUESTION_CATEGORIES.SYMBOL_OR_BUG),
+      effectiveCategories.some((c) => c !== QUESTION_CATEGORIES.SYMBOL_OR_BUG),
     isTestQuery: /\b(test|tests|spec|fuzz|pytest|jest|playwright)\b/i.test(text),
   };
 }

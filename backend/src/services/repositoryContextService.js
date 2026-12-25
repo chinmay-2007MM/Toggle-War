@@ -552,7 +552,11 @@ export async function retrieveRepositoryContext(session, question, options = {})
   const allSignals = Array.isArray(session?.architectureSignals)
     ? session.architectureSignals
     : [];
-  const preferredRolesSet = new Set(questionIntent.preferredRoles || []);
+  const roleSource =
+    Array.isArray(options.preferredRolesOverride) && options.preferredRolesOverride.length > 0
+      ? options.preferredRolesOverride
+      : questionIntent.preferredRoles || [];
+  const preferredRolesSet = new Set(roleSource);
   const matchedSignals = [];
 
   for (const sig of allSignals) {

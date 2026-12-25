@@ -283,3 +283,204 @@ test('Stage 1B.9A (Scenarios 14-17): ambiguity, prompt injection defense, and Ge
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Stage 1B.9A.1 (1-5, 10): sequential auth conversation stays on auth topic and shows evidence only when requested', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'repomind-1b9a1-'));
+  try {
+    const files = {
+      'README.md': '# PortalApp\n\nCommunity platform with Django backend and React frontend.\n',
+      'pyproject.toml': '[project]\nname = "portal-app"\ndependencies = ["django>=5.0"]\n',
+      'backend/settings.py': 'INSTALLED_APPS = ["apps.auth", "apps.mentorship"]\nAUTH_USER_MODEL = "apps.auth.User"\n',
+      'backend/apps/auth/middleware.py': 'def auth_middleware(get_response):\n    def middleware(request):\n        return get_response(request)\n    return middleware\n',
+      'backend/apps/mentorship/module.py': 'class Module:\n    title = "mentorship module"\n',
+      'frontend/components/ChapterMapWrapper.tsx': 'export function ChapterMapWrapper() { return null; }\n',
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      await fs.mkdir(path.dirname(full), { recursive: true });
+      await fs.writeFile(full, content, 'utf8');
+    }
+    const discovery = await discoverRepositoryFiles(dir);
+    const session = {
+      id: 'sess-seq-auth',
+      name: 'portal-app',
+      source: 'github',
+      tempDir: dir,
+      discovery,
+      chatHistory: [],
+      conversationMemory: null,
+    };
+    const analyzed = await analyzeRepositorySession(session);
+    Object.assign(session, {
+      graph: analyzed.graph,
+      analysis: analyzed.summary,
+      profile: analyzed.profile,
+      parsedFiles: analyzed.parsedFiles,
+      architectureSignals: analyzed.architectureSignals,
+      crossLanguageLinks: analyzed.crossLanguageLinks,
+    });
+
+    const captured = [];
+    const deps = makeMockGemini(captured, (args) => {
+      const isShowImpl = /Show me the relevant implementation/i.test(args.contents);
+      return {
+        text: JSON.stringify({
+          answer: isShowImpl
+            ? 'Authentication is wired via backend/apps/auth/middleware.py and backend/settings.py.'
+            : 'Authentication middleware verifies incoming requests before passing them to downstream views.',
+          evidence: [
+            {
+              filePath: 'backend/apps/auth/middleware.py',
+              lineStart: 1,
+              lineEnd: 4,
+              description: 'auth_middleware() definition',
+            },
+          ],
+          filesReferenced: ['backend/apps/auth/middleware.py'],
+          confidence: 'high',
+          limitations: [],
+          followUpSuggestions: [],
+        }),
+      };
+    });
+
+    // Turn 1: Mixed intro
+    const t1 = await askRepositoryAssistant(
+      session,
+      'What is authentication middleware, and how is it implemented in this project?',
+      { geminiDeps: deps }
+    );
+    assert.equal(t1.conversationContext.queryMode, QUERY_MODES.MIXED);
+    assert.equal(t1.evidence.length, 1);
+
+    // Turn 2: "What does the authentication module do?" (must NOT switch to mentorship/module.py)
+    const t2 = await askRepositoryAssistant(session, 'What does the authentication module do?', {
+      geminiDeps: deps,
+    });
+    assert.equal(t2.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(session.conversationMemory.lastCategory, 'authentication');
+    assert.ok(session.conversationMemory.discussedFiles.includes('backend/apps/auth/middleware.py'));
+    assert.deepEqual(t2.evidence, []); // Conditional evidence omitted unless code requested
+
+    // Turn 3: Simplify
+    const t3 = await askRepositoryAssistant(session, 'Can you explain that in simpler terms?', {
+      geminiDeps: deps,
+    });
+    assert.equal(t3.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(t3.conversationContext.explanationLevel, EXPLANATION_LEVELS.BEGINNER);
+    assert.ok(captured[2].contents.includes('backend/apps/auth/middleware.py'));
+    assert.deepEqual(t3.evidence, []);
+
+    // Turn 4: Why necessary
+    const t4 = await askRepositoryAssistant(session, 'Why is it necessary?', { geminiDeps: deps });
+    assert.equal(t4.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(session.conversationMemory.lastCategory, 'authentication');
+    assert.deepEqual(t4.evidence, []);
+
+    // Turn 5: After auth succeeds
+    const t5 = await askRepositoryAssistant(session, 'What happens after authentication succeeds?', {
+      geminiDeps: deps,
+    });
+    assert.equal(t5.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(session.conversationMemory.lastCategory, 'authentication');
+
+    // Turn 6: Explicitly request implementation -> MUST return verified evidence!
+    const t6 = await askRepositoryAssistant(session, 'Show me the relevant implementation.', {
+      geminiDeps: deps,
+    });
+    assert.equal(t6.conversationContext.queryMode, QUERY_MODES.FOLLOW_UP);
+    assert.equal(t6.evidence.length, 1);
+    assert.equal(t6.evidence[0].filePath, 'backend/apps/auth/middleware.py');
+
+    // 6. General Express middleware question against a Django repository
+    const expressRes = await askRepositoryAssistant(
+      session,
+      'What is middleware in Express? Explain with a simple example.',
+      {
+        geminiDeps: makeMockGemini(captured, () => ({
+          text: JSON.stringify({
+            answer: 'In Express, middleware functions receive (req, res, next) and run in sequence.',
+            evidence: [],
+            filesReferenced: [],
+            confidence: 'high',
+            limitations: [],
+            followUpSuggestions: [],
+          }),
+        })),
+      }
+    );
+    assert.equal(expressRes.conversationContext.queryMode, QUERY_MODES.GENERAL_KNOWLEDGE);
+    assert.ok(captured[captured.length - 1].contents.includes('"requestedTechnology":"Express"'));
+    assert.deepEqual(expressRes.evidence, []);
+
+    // 7. General overview hides visible citation dump while still grounding internally
+    const overviewRes = await askRepositoryAssistant(
+      session,
+      'Hey, can you explain what this project is about?',
+      {
+        geminiDeps: makeMockGemini([], () => ({
+          text: JSON.stringify({
+            answer: 'PortalApp is a community platform with a Django backend and React frontend.',
+            evidence: [{ filePath: 'README.md', lineStart: 1, lineEnd: 5, description: 'README' }],
+            filesReferenced: ['README.md'],
+            confidence: 'high',
+            limitations: [],
+            followUpSuggestions: [],
+          }),
+        })),
+      }
+    );
+    assert.deepEqual(overviewRes.evidence, []);
+    assert.deepEqual(overviewRes.filesReferenced, []);
+    assert.ok(session.conversationMemory.discussedFiles.includes('README.md'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1B.9A.1 (11-12): negative feature claims calibrate confidence based on actual coverage', async () => {
+  const { session, dir } = await createSampleSession();
+  try {
+    // 11. Incomplete coverage (pendingFiles > 0) -> MUST cap at LOW even if model claims HIGH
+    session.analysis = { ...session.analysis, pendingFiles: 25 };
+    const incomplete = await askRepositoryAssistant(
+      session,
+      'Does this project have a payment gateway integration?',
+      {
+        geminiDeps: makeMockGemini([], () => ({
+          text: JSON.stringify({
+            answer: 'No payment gateway integration was found in this repository.',
+            evidence: [],
+            filesReferenced: [],
+            confidence: 'high',
+            limitations: [],
+            followUpSuggestions: [],
+          }),
+        })),
+      }
+    );
+    assert.equal(incomplete.confidence, 'low');
+
+    // 12. Full analyzed coverage (pendingFiles === 0) -> cap at MEDIUM (never HIGH with 0 evidence)
+    session.analysis = { ...session.analysis, pendingFiles: 0 };
+    const complete = await askRepositoryAssistant(
+      session,
+      'Does this project have a payment gateway integration?',
+      {
+        geminiDeps: makeMockGemini([], () => ({
+          text: JSON.stringify({
+            answer: 'No payment gateway integration was found in this repository.',
+            evidence: [],
+            filesReferenced: [],
+            confidence: 'high',
+            limitations: [],
+            followUpSuggestions: [],
+          }),
+        })),
+      }
+    );
+    assert.equal(complete.confidence, 'medium');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
