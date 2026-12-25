@@ -4,6 +4,21 @@
  * without hardcoding repository filenames or making extra AI calls.
  */
 
+export const QUERY_MODES = {
+  GENERAL_KNOWLEDGE: 'general_knowledge',
+  REPOSITORY_SPECIFIC: 'repository_specific',
+  MIXED: 'mixed',
+  FOLLOW_UP: 'follow_up',
+};
+
+export const EXPLANATION_LEVELS = {
+  BEGINNER: 'beginner',
+  INTERMEDIATE: 'intermediate',
+  ADVANCED: 'advanced',
+  CODE: 'code',
+  ARCHITECTURE: 'architecture',
+};
+
 export const QUESTION_CATEGORIES = {
   REPOSITORY_OVERVIEW: 'repository_overview',
   BACKEND_ARCHITECTURE: 'backend_architecture',
@@ -144,10 +159,72 @@ export const CATEGORY_TO_SIGNAL_ROLES = {
   [QUESTION_CATEGORIES.SYMBOL_OR_BUG]: [],
 };
 
+const FOLLOW_UP_PATTERNS = [
+  /^\s*(?:can you\s+)?explain\s+(?:that|this|it)\s+(?:more\s+)?(?:simply|simply please|in simple terms|easier|again)/i,
+  /^\s*(?:simpler|more simply|eli5|in plain english|too complex)/i,
+  /^\s*why\s+is\s+(?:that|this|it)\s+(?:necessary|needed|important|used)/i,
+  /^\s*what\s+happens\s+(?:after\s+(?:this|that)|next)/i,
+  /^\s*(?:can you\s+)?show\s+(?:me\s+)?an?\s+example/i,
+  /^\s*how\s+does\s+(?:this|that|it)\s+connect\s+to\s+(?:the\s+)?previous/i,
+  /^\s*(?:tell me more|go deeper|elaborate|expand on (?:that|this)|continue)/i,
+  /^\s*and\s+(?:what about|how about|why|then)/i,
+];
+
+const GENERAL_CONCEPT_PATTERNS = [
+  /^\s*what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?([a-z0-9\s/-]{2,40})\??\s*$/i,
+  /^\s*explain\s+(?:a\s+|an\s+|the\s+)?(?:rest\s+api|graphql|middleware|dependency\s+injection|docker|jwt|oauth|cors|csrf|sql|nosql|orm|mvc|ci\/cd|caching|redis|async\/await|closures?|promises?|webhooks?|microservices?)/i,
+  /^\s*what\s+is\s+the\s+difference\s+between\b/i,
+];
+
+const REPO_ANCHOR_PATTERNS = [
+  /\b(?:here|this\s+(?:project|repo|repository|codebase|app|service|backend|frontend|function|file|class|module|component|route))\b/i,
+  /\bin\s+this\s+(?:project|repo|repository|codebase|app)\b/i,
+  /\bwhere\s+(?:is|are)\b/i,
+  /\bshow\s+where\b/i,
+  /\b[a-zA-Z0-9_-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|pyi|json|toml|ya?ml|md)\b/,
+  /\b(?:GET|POST|PUT|PATCH|DELETE)\s+\//,
+];
+
+const BEGINNER_PATTERNS = [
+  /\b(?:simple|simply|simpler|beginner|eli5|plain\s+english|new\s+to|like\s+i'?m\s+5|easy\s+to\s+understand|analog(?:y|ies))\b/i,
+];
+
+const ADVANCED_PATTERNS = [
+  /\b(?:trade-?offs?|scalabilit|design\s+decisions?|bottlenecks?|architectural\s+debt|deep\s+dive|advanced|internals|performance\s+implications?)\b/i,
+];
+
+const CODE_EXPLANATION_PATTERNS = [
+  /\b(?:what\s+does\s+(?:this|the)\s+(?:function|method|class|handler)|inputs?\s+and\s+outputs?|execution\s+flow|line\s+by\s+line|explain\s+this\s+code)\b/i,
+  /\b(?:def|function|class)\s+[A-Za-z_]/,
+];
+
+/**
+ * Infers explanation level from question wording and previous conversation state.
+ */
+export function inferExplanationLevel(question, categories = [], conversationMemory = null) {
+  const text = String(question || '').trim();
+  if (BEGINNER_PATTERNS.some((re) => re.test(text))) return EXPLANATION_LEVELS.BEGINNER;
+  if (ADVANCED_PATTERNS.some((re) => re.test(text))) return EXPLANATION_LEVELS.ADVANCED;
+  if (CODE_EXPLANATION_PATTERNS.some((re) => re.test(text))) return EXPLANATION_LEVELS.CODE;
+  if (
+    categories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW) ||
+    categories.includes(QUESTION_CATEGORIES.BACKEND_ARCHITECTURE) ||
+    categories.includes(QUESTION_CATEGORIES.FRONTEND_ARCHITECTURE) ||
+    categories.includes(QUESTION_CATEGORIES.FRONTEND_BACKEND_FLOW)
+  ) {
+    return EXPLANATION_LEVELS.ARCHITECTURE;
+  }
+  if (conversationMemory?.explanationLevel && FOLLOW_UP_PATTERNS.some((re) => re.test(text))) {
+    return conversationMemory.explanationLevel;
+  }
+  return EXPLANATION_LEVELS.INTERMEDIATE;
+}
+
 /**
  * Classifies a natural-language question deterministically.
+ * Optional conversationMemory enables follow-up detection without extra AI calls.
  */
-export function classifyQuestion(question) {
+export function classifyQuestion(question, conversationMemory = null) {
   const text = String(question || '').trim();
   const categories = [];
 
@@ -161,6 +238,39 @@ export function classifyQuestion(question) {
     categories.push(QUESTION_CATEGORIES.SYMBOL_OR_BUG);
   }
 
+  const hasHistory = Boolean(
+    conversationMemory &&
+      (conversationMemory.lastTopic ||
+        (Array.isArray(conversationMemory.recentTurns) && conversationMemory.recentTurns.length > 0))
+  );
+
+  const isFollowUp = hasHistory && FOLLOW_UP_PATTERNS.some((re) => re.test(text));
+  const hasRepoAnchor =
+    REPO_ANCHOR_PATTERNS.some((re) => re.test(text)) ||
+    categories.some((c) =>
+      [
+        QUESTION_CATEGORIES.REPOSITORY_OVERVIEW,
+        QUESTION_CATEGORIES.APP_REGISTRATION,
+        QUESTION_CATEGORIES.BACKEND_ARCHITECTURE,
+        QUESTION_CATEGORIES.FRONTEND_ARCHITECTURE,
+        QUESTION_CATEGORIES.FRONTEND_BACKEND_FLOW,
+      ].includes(c)
+    );
+  const matchesGeneralConcept =
+    GENERAL_CONCEPT_PATTERNS.some((re) => re.test(text)) &&
+    !categories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW);
+
+  let queryMode = QUERY_MODES.REPOSITORY_SPECIFIC;
+  if (isFollowUp) {
+    queryMode = QUERY_MODES.FOLLOW_UP;
+  } else if (matchesGeneralConcept && hasRepoAnchor) {
+    queryMode = QUERY_MODES.MIXED;
+  } else if (matchesGeneralConcept && !hasRepoAnchor) {
+    queryMode = QUERY_MODES.GENERAL_KNOWLEDGE;
+  } else if (/\band\s+(?:how|where)\s+is\s+(?:it|that)\s+(?:used|implemented)/i.test(text)) {
+    queryMode = QUERY_MODES.MIXED;
+  }
+
   const preferredRoles = new Set();
   for (const cat of categories) {
     for (const role of CATEGORY_TO_SIGNAL_ROLES[cat] || []) {
@@ -168,14 +278,21 @@ export function classifyQuestion(question) {
     }
   }
 
+  const explanationLevel = inferExplanationLevel(text, categories, conversationMemory);
+
   return {
     categories,
     primaryCategory: categories[0],
     preferredRoles: Array.from(preferredRoles),
+    queryMode,
+    explanationLevel,
+    isFollowUp,
+    referencesPrevious: isFollowUp,
+    needsRepositoryRetrieval: queryMode !== QUERY_MODES.GENERAL_KNOWLEDGE,
     isGeneralOverview: categories.includes(QUESTION_CATEGORIES.REPOSITORY_OVERVIEW),
-    isArchitectural: categories.some(
-      (c) => c !== QUESTION_CATEGORIES.SYMBOL_OR_BUG
-    ),
+    isArchitectural:
+      queryMode !== QUERY_MODES.GENERAL_KNOWLEDGE &&
+      categories.some((c) => c !== QUESTION_CATEGORIES.SYMBOL_OR_BUG),
     isTestQuery: /\b(test|tests|spec|fuzz|pytest|jest|playwright)\b/i.test(text),
   };
 }

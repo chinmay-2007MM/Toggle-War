@@ -81,6 +81,8 @@ export async function createIngestionSession({ name, source, tempDirRoot, nowMs 
     profile: null,
     graph: null,
     parsedFiles: null,
+    chatHistory: [],
+    conversationMemory: null,
     traces: new Map(),
     impactAnalyses: new Map(),
     releaseProposals: new Map(),
