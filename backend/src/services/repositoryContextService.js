@@ -305,7 +305,12 @@ async function readSafeSourceExcerpt(session, relativePath, focusLineRanges = []
     let lineEnd = Math.min(allLines.length, MAX_LINES_PER_EXCERPT);
 
     if (focusLineRanges.length > 0) {
-      const sorted = [...focusLineRanges].sort((a, b) => a.startLine - b.startLine);
+      const sorted = [...focusLineRanges].sort((a, b) => {
+        const pa = typeof a.priority === 'number' ? a.priority : 0;
+        const pb = typeof b.priority === 'number' ? b.priority : 0;
+        if (pb !== pa) return pb - pa;
+        return (a.startLine || 1) - (b.startLine || 1);
+      });
       const first = sorted[0];
       lineStart = Math.max(1, (first.startLine || 1) - 10);
       lineEnd = Math.min(allLines.length, lineStart + MAX_LINES_PER_EXCERPT - 1);
@@ -630,7 +635,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
     recordFileReason(hp, 'stack_frame_match');
     const ranges = hintLineRanges.get(hp);
     if (Array.isArray(ranges) && ranges.length > 0) {
-      focusLinesByFile.set(hp, [...ranges]);
+      focusLinesByFile.set(
+        hp,
+        ranges.map((r) => ({ ...r, priority: 100 }))
+      );
     }
   }
 
@@ -645,9 +653,12 @@ export async function retrieveRepositoryContext(session, question, options = {})
         if (!focusLinesByFile.has(node.relativePath)) {
           focusLinesByFile.set(node.relativePath, []);
         }
+        // Avoid letting generic file-node startLine: 1 override matched symbol/resolver lines
+        const isGenericFileStart = node.type === 'file' && node.startLine === 1;
         focusLinesByFile.get(node.relativePath).push({
           startLine: node.startLine,
           endLine: node.endLine || node.startLine,
+          priority: isGenericFileStart ? 0 : 20 + Math.min(30, score),
         });
       }
     }
@@ -698,7 +709,11 @@ export async function retrieveRepositoryContext(session, question, options = {})
       if (!focusLinesByFile.has(sig.relativePath)) {
         focusLinesByFile.set(sig.relativePath, []);
       }
-      focusLinesByFile.get(sig.relativePath).push({ startLine: sig.line, endLine: sig.line });
+      focusLinesByFile.get(sig.relativePath).push({
+        startLine: sig.line,
+        endLine: sig.line,
+        priority: 40 + Math.min(40, lexicalSig * 6),
+      });
     }
   }
 
@@ -740,10 +755,30 @@ export async function retrieveRepositoryContext(session, question, options = {})
     if (link.sourcePath && !isExcludedContextPath(link.sourcePath)) {
       fileScoreMap.set(link.sourcePath, (fileScoreMap.get(link.sourcePath) || 0) + linkBoost);
       recordFileReason(link.sourcePath, `cross_language:${link.provenance}`);
+      if (link.sourceLine) {
+        if (!focusLinesByFile.has(link.sourcePath)) {
+          focusLinesByFile.set(link.sourcePath, []);
+        }
+        focusLinesByFile.get(link.sourcePath).push({
+          startLine: link.sourceLine,
+          endLine: link.sourceLine,
+          priority: 80 + Math.min(20, score),
+        });
+      }
     }
     if (link.targetPath && !isExcludedContextPath(link.targetPath)) {
       fileScoreMap.set(link.targetPath, (fileScoreMap.get(link.targetPath) || 0) + linkBoost);
       recordFileReason(link.targetPath, `cross_language:${link.provenance}`);
+      if (link.targetLine) {
+        if (!focusLinesByFile.has(link.targetPath)) {
+          focusLinesByFile.set(link.targetPath, []);
+        }
+        focusLinesByFile.get(link.targetPath).push({
+          startLine: link.targetLine,
+          endLine: link.targetLine,
+          priority: 85 + Math.min(20, score),
+        });
+      }
     }
   }
 
