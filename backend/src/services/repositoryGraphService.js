@@ -8,6 +8,7 @@ import {
 import { resolveMountedRoutes } from './routeAnalysisService.js';
 import { buildRepositoryProfile } from './repositoryProfileService.js';
 import {
+  discoverPythonSourceRoots,
   parsePythonSourceContent,
   resolvePythonImportTarget,
 } from './pythonParserService.js';
@@ -177,6 +178,9 @@ export async function analyzeRepositorySession(session, options = {}) {
     mountedRoutesByFile.get(route.relativePath).push(route);
   }
 
+  // Discover Python source roots once per analysis for accurate internal import resolution
+  const pythonSourceRoots = discoverPythonSourceRoots(discoveredFileSet);
+
   // Also add Django URL patterns into mountedRoutesByFile (with simple include prefix composition)
   const djangoIncludePrefixes = new Map(); // modulePath -> prefix
   for (const pf of parsedFiles) {
@@ -186,7 +190,8 @@ export async function analyzeRepositorySession(session, options = {}) {
         const resolvedInclude = resolvePythonImportTarget(
           pf.relativePath,
           u.includeTarget,
-          discoveredFileSet
+          discoveredFileSet,
+          pythonSourceRoots
         );
         if (resolvedInclude.resolutionStatus === 'resolved' && resolvedInclude.targetPath) {
           djangoIncludePrefixes.set(
@@ -433,7 +438,7 @@ export async function analyzeRepositorySession(session, options = {}) {
     const isPythonFile = PYTHON_EXTENSIONS.has(parsed.extension);
     for (const imp of parsed.imports) {
       const resolved = isPythonFile
-        ? resolvePythonImportTarget(relPath, imp.source, discoveredFileSet)
+        ? resolvePythonImportTarget(relPath, imp.source, discoveredFileSet, pythonSourceRoots)
         : resolveImportTarget(relPath, imp.source, discoveredFileSet, resolutionContext);
 
       if (resolved.resolutionStatus === 'resolved') {

@@ -134,7 +134,7 @@ const BINARY_EXTENSIONS = new Set([
 export function isExcludedContextPath(relativePath) {
   if (!relativePath || typeof relativePath !== 'string') return true;
   const normalized = relativePath.replace(/\\/g, '/').trim();
-  if (!normalized || normalized.includes('..')) return true;
+  if (!normalized || /(^|\/)\.\.(\/|$)/.test(normalized)) return true;
 
   for (const pattern of SENSITIVE_PATH_PATTERNS) {
     if (pattern.test(normalized)) {
@@ -214,6 +214,28 @@ function scoreText(text, tokens) {
   return score;
 }
 
+const PRECISION_GENERIC_WORDS = new Set([
+  'request',
+  'requests',
+  'response',
+  'responses',
+  'fail',
+  'fails',
+  'failed',
+  'failure',
+  'error',
+  'errors',
+  'wrong',
+  'return',
+  'returns',
+  'result',
+  'results',
+  'submit',
+  'submitted',
+  'when',
+  'not',
+]);
+
 /**
  * Token-aware scoring for precision bug investigations.
  * Avoids substring collisions (e.g. "post" matching "posts" or "pull_requests")
@@ -225,6 +247,7 @@ function scoreTextPrecision(text, tokens) {
   const lower = String(text).toLowerCase();
   let score = 0;
   for (const token of tokens) {
+    if (PRECISION_GENERIC_WORDS.has(token)) continue;
     const tokenParts = splitIdentifierTokens(token);
     if (lower === token) {
       score += 8;
@@ -236,7 +259,6 @@ function scoreTextPrecision(text, tokens) {
     ) {
       score += 4;
     } else if (token.length >= 5 && wordSet.size > 0) {
-      // Allow prefix match only for longer domain stems (e.g. "auth" -> "authentication" handled via synonyms)
       for (const w of wordSet) {
         if (w.length >= 5 && w.startsWith(token)) {
           score += 2;
@@ -347,6 +369,22 @@ export async function retrieveRepositoryContext(session, question, options = {})
   const hintPathSet = new Set(hintPaths);
   const precisionMode = Boolean(options.precisionMode);
   const excludeNoiseFiles = Boolean(options.excludeNoiseFiles);
+  // In precision mode, exclude ALL-CAPS HTTP verbs used in request context (e.g. "POST requests")
+  // so they don't collide with domain entity names like a "Post" model or "PostCard" component.
+  const HTTP_VERB_TOKENS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
+  const GENERIC_PATH_TOKENS = new Set([
+    'backend', 'frontend', 'src', 'app', 'apps', 'server', 'client',
+    'internal', 'common', 'core', 'query', 'queries', 'mutation', 'mutations',
+    'parsing', 'parse', 'routing',
+  ]);
+  const effectiveTokens = precisionMode
+    ? tokens.filter((t) => {
+        if (GENERIC_PATH_TOKENS.has(t)) return false;
+        if (!HTTP_VERB_TOKENS.has(t)) return true;
+        const httpVerbRe = new RegExp(`\\b${t.toUpperCase()}\\s+(?:request|requests|endpoint|endpoints|api|call|calls|handler|route|/)`);
+        return !httpVerbRe.test(String(question || ''));
+      })
+    : tokens;
   const maxExcerptFiles =
     typeof options.maxExcerptFiles === 'number' && options.maxExcerptFiles > 0
       ? Math.min(12, Math.floor(options.maxExcerptFiles))
@@ -373,10 +411,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
     if (isExcludedContextPath(node.relativePath || 'safe')) continue;
 
     let lexical =
-      scoreFn(node.label, tokens) * 2 +
-      scoreFn(node.relativePath, tokens) * 2 +
-      scoreFn(node.metadata?.method, tokens) +
-      scoreFn(node.metadata?.path, tokens);
+      scoreFn(node.label, effectiveTokens) * 2 +
+      scoreFn(node.relativePath, effectiveTokens) * 2 +
+      scoreFn(node.metadata?.method, effectiveTokens) +
+      scoreFn(node.metadata?.path, effectiveTokens);
 
     if (lexical > 0) {
       addNodeScore(node.id, lexical, 'lexical_match');
@@ -401,7 +439,7 @@ export async function retrieveRepositoryContext(session, question, options = {})
       }
     }
 
-    if (broadArchitecture) {
+    if (broadArchitecture && !precisionMode) {
       if (node.type === 'api_route') addNodeScore(node.id, 4, 'architecture_overview');
       else if (node.type === 'file' || node.type === 'component') {
         addNodeScore(node.id, 2, 'architecture_overview');
@@ -628,7 +666,7 @@ export async function retrieveRepositoryContext(session, question, options = {})
   for (const sig of allSignals) {
     if (!sig?.relativePath || isExcludedContextPath(sig.relativePath)) continue;
     const roleMatches = preferredRolesSet.has(sig.role);
-    const lexicalSig = scoreFn(`${sig.label} ${sig.evidence} ${sig.relativePath}`, tokens);
+    const lexicalSig = scoreFn(`${sig.label} ${sig.evidence} ${sig.relativePath}`, effectiveTokens);
     if (!roleMatches && lexicalSig === 0) continue;
     if (!isTestQuery && isTestPath(sig.relativePath)) continue;
     if (excludeNoiseFiles && !isTestQuery && !hintPathSet.has(sig.relativePath) && isInvestigationNoisePath(sig.relativePath)) {
@@ -667,8 +705,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
   const scoredCrossLinks = crossLinks
     .map((l) => {
       const lex = scoreFn(
-        `${l.operationName} ${l.rootField} ${l.targetField} ${l.sourcePath} ${l.targetPath}`,
-        tokens
+        precisionMode
+          ? `${l.operationName} ${l.rootField} ${l.targetField}`
+          : `${l.operationName} ${l.rootField} ${l.targetField} ${l.sourcePath} ${l.targetPath}`,
+        effectiveTokens
       );
       const isFlowQuery =
         questionIntent.categories.includes('graphql') ||
@@ -700,13 +740,16 @@ export async function retrieveRepositoryContext(session, question, options = {})
       ...(parsed.components || []).map((c) => c.name),
       ...(parsed.routes || []).map((r) => `${r.method} ${r.path}`),
     ].join(' ');
-    let s = scoreFn(parsed.relativePath, tokens) * 2 + scoreFn(symbolNames, tokens);
+    let s = scoreFn(parsed.relativePath, effectiveTokens) * 2 + scoreFn(symbolNames, effectiveTokens);
 
     if (!isTestQuery && isTestPath(parsed.relativePath) && s > 0) {
       s = Math.max(1, Math.floor(s * 0.25));
     }
 
-    if (s > 0 || (broadArchitecture && fileScoreMap.size < maxExcerptFiles)) {
+    if (
+      s > 0 ||
+      (!precisionMode && broadArchitecture && fileScoreMap.size < maxExcerptFiles)
+    ) {
       fileScoreMap.set(parsed.relativePath, (fileScoreMap.get(parsed.relativePath) || 0) + s);
       if (s > 0) recordFileReason(parsed.relativePath, 'lexical_match');
     }

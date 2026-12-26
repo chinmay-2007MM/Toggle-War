@@ -65,25 +65,64 @@ function isExternalFramePath(rawFile) {
     norm.startsWith('internal/') ||
     norm.includes('/node_modules/') ||
     norm.startsWith('node_modules/') ||
+    norm.includes('/site-packages/') ||
+    norm.startsWith('site-packages/') ||
+    norm.includes('/dist-packages/') ||
+    norm.includes('/lib/python') ||
+    norm.includes('/python3') ||
+    norm.startsWith('<frozen ') ||
+    norm === '<stdin>' ||
+    norm === '<string>' ||
     norm.includes('<anonymous>')
   );
 }
 
+const PYTHON_CHAIN_MARKER_RE =
+  /^(?:During handling of the above exception, another exception occurred:|The above exception was the direct cause of the following exception:)$/i;
+
 /**
- * Deterministically extracts JS/TS stack frames from common V8 / SpiderMonkey formats.
- * Never executes the stack trace. Handles malformed inputs safely.
+ * Deterministically extracts JS/TS (V8 / SpiderMonkey) and Python traceback frames.
+ * Tracks chained Python exceptions via chainIndex. Never executes the stack trace.
  */
 export function parseStackTrace(stackTraceText) {
   if (typeof stackTraceText !== 'string' || !stackTraceText.trim()) {
     return [];
   }
 
-  const lines = stackTraceText.slice(0, MAX_STACK_TRACE).split(/\r?\n/).slice(0, 60);
+  const lines = stackTraceText.slice(0, MAX_STACK_TRACE).split(/\r?\n/).slice(0, 100);
   const frames = [];
+  let chainIndex = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+
+    if (PYTHON_CHAIN_MARKER_RE.test(trimmed)) {
+      chainIndex += 1;
+      continue;
+    }
+
+    // Python: File "path/to/file.py", line 42, in func_name
+    const pyMatch =
+      /^File\s+["']([^"']+)["']\s*,\s*line\s+(\d+)(?:\s*,\s*in\s+([^\s]+))?/i.exec(
+        trimmed
+      );
+    if (pyMatch) {
+      const rawFile = pyMatch[1].trim();
+      const lineNumber = Number(pyMatch[2]);
+      const functionName = pyMatch[3] ? pyMatch[3].trim() : null;
+      if (!rawFile || !Number.isSafeInteger(lineNumber) || lineNumber < 1) continue;
+      frames.push({
+        language: 'python',
+        functionName,
+        rawFile,
+        line: lineNumber,
+        column: null,
+        chainIndex,
+        isExternal: isExternalFramePath(rawFile),
+      });
+      continue;
+    }
 
     // V8: "at fnName (path:line:col)" or "at path:line:col"
     let match =
@@ -113,6 +152,239 @@ export function parseStackTrace(stackTraceText) {
   }
 
   return frames;
+}
+
+const DIAGNOSTIC_STATUS_BY_KIND = {
+  fact: 'observed_fact',
+  root_cause: 'root_cause_candidate',
+  hypothesis: 'unconfirmed_hypothesis',
+  symptom: 'symptom',
+  configuration_dependent: 'configuration_dependent',
+  runtime_only: 'runtime_only',
+  missing_evidence: 'missing_evidence',
+};
+
+const ALLOWED_CAUSE_KINDS = new Set(Object.keys(DIAGNOSTIC_STATUS_BY_KIND));
+
+function normalizeDiagnosticCause(rawCause, allowedFiles) {
+  const hasValidFile =
+    typeof rawCause.filePath === 'string' &&
+    !isExcludedContextPath(rawCause.filePath) &&
+    allowedFiles.has(rawCause.filePath.trim());
+  const lineStart =
+    hasValidFile && Number.isFinite(Number(rawCause.lineStart))
+      ? Math.max(1, Math.floor(Number(rawCause.lineStart)))
+      : null;
+  const lineEnd =
+    hasValidFile && Number.isFinite(Number(rawCause.lineEnd))
+      ? Math.max(lineStart || 1, Math.floor(Number(rawCause.lineEnd)))
+      : lineStart;
+
+  const requestedKind = String(rawCause.kind || 'hypothesis').toLowerCase().trim();
+  let kind = ALLOWED_CAUSE_KINDS.has(requestedKind) ? requestedKind : 'hypothesis';
+
+  // Enforce strict grounding: facts and root_cause claims require real file evidence.
+  // A root_cause also requires line-level support; otherwise downgrade to hypothesis.
+  if (kind === 'fact' && !hasValidFile) {
+    kind = 'hypothesis';
+  }
+  if (kind === 'root_cause' && (!hasValidFile || lineStart === null)) {
+    kind = 'hypothesis';
+  }
+
+  const requestedConf = ['high', 'medium', 'low'].includes(String(rawCause.confidence).toLowerCase())
+    ? String(rawCause.confidence).toLowerCase()
+    : 'low';
+  let confidence = requestedConf;
+  if (['hypothesis', 'symptom', 'runtime_only', 'missing_evidence'].includes(kind) && confidence === 'high') {
+    confidence = hasValidFile ? 'medium' : 'low';
+  }
+  if (kind === 'configuration_dependent' && confidence === 'high' && !hasValidFile) {
+    confidence = 'low';
+  }
+
+  return {
+    title: rawCause.title.trim(),
+    kind,
+    diagnosticStatus: DIAGNOSTIC_STATUS_BY_KIND[kind],
+    confidence,
+    explanation: rawCause.explanation.trim(),
+    filePath: hasValidFile ? rawCause.filePath.trim() : null,
+    lineStart,
+    lineEnd,
+  };
+}
+
+const CONTEXTUAL_FILE_RE =
+  /(^|\/)(package\.json|package-lock\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|poetry\.lock|uv\.lock|requirements[\w.-]*\.txt|pipfile(\.lock)?|setup\.py|setup\.cfg|tsconfig(\.[\w-]+)?\.json|jsconfig(\.[\w-]+)?\.json|readme(\.[a-z0-9]+)?|license(\.[a-z0-9]+)?|changelog(\.[a-z0-9]+)?|cargo\.toml|go\.mod|pom\.xml|build\.gradle(\.kts)?)$/i;
+
+function isContextualManifestPath(filePath) {
+  return CONTEXTUAL_FILE_RE.test(String(filePath || '').replace(/\\/g, '/').trim());
+}
+
+/**
+ * Deterministically calibrates overall investigation confidence AND returns an auditable
+ * structured decision record explaining exactly which rule selected the confidence level.
+ * Distinguishes diagnostic implementation evidence from contextual manifest/doc evidence.
+ * Single-language repositories with strong line-backed root-cause evidence remain eligible
+ * for HIGH confidence without requiring a cross-language execution path.
+ */
+export function calibrateInvestigationConfidenceWithReason({
+  requestedConfidence,
+  summary,
+  evidence,
+  potentialCauses,
+  matchedFrames,
+  executionPaths,
+  context,
+}) {
+  const rank = { low: 0, medium: 1, high: 2 };
+  const byRank = ['low', 'medium', 'high'];
+  const requested = ['high', 'medium', 'low'].includes(String(requestedConfidence).toLowerCase())
+    ? String(requestedConfidence).toLowerCase()
+    : 'medium';
+
+  const summaryLower = String(summary || '').toLowerCase();
+  const isNegativeClaim =
+    /\b(no\s+(?:[\w-]+\s+){0,3}(?:evidence|implementation|support|integration|route|handler|module|code|feature|gateway)|does\s+not\s+(?:exist|have|implement|use|contain|include)|not\s+found|none\s+found)\b/.test(
+      summaryLower
+    );
+  const isDomainMismatch =
+    /\b(domain\s+mismatch|mismatch\s+between|unrelated\s+(?:to|or\s+fictitious)|fictitious\s+component|no\s+implementation\s+code\s+or\s+references|no\s+\w+\s+or\s+\w+\s+modules?\s+present|not\s+present\s+in\s+(?:the\s+provided\s+evidence|this\s+repository)|contains\s+only\s+a\s+basic)\b/.test(
+      summaryLower
+    ) ||
+    potentialCauses.some((c) =>
+      /domain\s+mismatch|mismatch\s+between|unrelated\s+or\s+fictitious|fictitious\s+component/i.test(
+        String(c.title || '')
+      )
+    );
+  const fullCoverage = Boolean(
+    context?.repository?.summary?.analyzedFiles > 0 &&
+      !context?.repository?.summary?.pendingFiles
+  );
+
+  // Separate diagnostic implementation evidence from contextual manifest/README citations
+  const diagnosticEvidence = evidence.filter(
+    (e) => e.filePath && e.lineStart !== null && !isContextualManifestPath(e.filePath)
+  );
+  const contextualEvidence = evidence.filter(
+    (e) => e.filePath && isContextualManifestPath(e.filePath)
+  );
+
+  const uniqueDiagnosticSpans = new Set(
+    diagnosticEvidence.map((e) => `${e.filePath}:${e.lineStart}-${e.lineEnd ?? e.lineStart}`)
+  );
+  const diagnosticEvidenceCount = uniqueDiagnosticSpans.size;
+  const contextualEvidenceCount = contextualEvidence.length;
+  const independentEvidenceFiles = new Set(diagnosticEvidence.map((e) => e.filePath)).size;
+
+  const hasRootCauseSupport = potentialCauses.some(
+    (c) =>
+      c.kind === 'root_cause' &&
+      c.filePath &&
+      c.lineStart !== null &&
+      !isContextualManifestPath(c.filePath)
+  );
+  const hasFactSupport = potentialCauses.some(
+    (c) =>
+      c.kind === 'fact' &&
+      c.filePath &&
+      c.lineStart !== null &&
+      !isContextualManifestPath(c.filePath)
+  );
+  const hasOnlySpeculativeCauses =
+    potentialCauses.length > 0 &&
+    potentialCauses.every((c) =>
+      ['hypothesis', 'symptom', 'runtime_only', 'missing_evidence'].includes(c.kind)
+    );
+  const hasCompleteExecutionPath = executionPaths.some(
+    (p) => p.kind === 'cross_language' && p.steps.length >= 2
+  );
+  const hasStackFrame = matchedFrames.length > 0;
+
+  let maxAllowed = 'low';
+  let evidenceConfidence = 'low';
+  let rule = 'insufficient_diagnostic_evidence';
+
+  if (isDomainMismatch && diagnosticEvidenceCount === 0) {
+    maxAllowed = 'low';
+    evidenceConfidence = contextualEvidenceCount > 0 ? 'medium' : 'low';
+    rule = 'domain_mismatch_no_diagnostic_evidence';
+  } else if (isNegativeClaim && diagnosticEvidenceCount === 0) {
+    maxAllowed = fullCoverage ? 'medium' : 'low';
+    evidenceConfidence = fullCoverage ? 'medium' : 'low';
+    rule = fullCoverage
+      ? 'negative_claim_full_coverage'
+      : 'negative_claim_incomplete_coverage';
+  } else if (hasStackFrame && diagnosticEvidenceCount >= 1 && !hasOnlySpeculativeCauses) {
+    maxAllowed = 'high';
+    evidenceConfidence = 'high';
+    rule = hasRootCauseSupport
+      ? 'traceback_backed_root_cause'
+      : 'traceback_backed_observed_fact';
+  } else if (
+    diagnosticEvidenceCount >= 2 &&
+    hasRootCauseSupport &&
+    (independentEvidenceFiles >= 2 || hasCompleteExecutionPath) &&
+    !hasOnlySpeculativeCauses
+  ) {
+    maxAllowed = fullCoverage ? 'high' : 'medium';
+    evidenceConfidence = 'high';
+    rule = fullCoverage
+      ? independentEvidenceFiles >= 2 && !hasCompleteExecutionPath
+        ? 'single_language_multi_file_root_cause'
+        : 'multi_source_supported_root_cause'
+      : 'multi_source_root_cause_incomplete_coverage';
+  } else if (
+    diagnosticEvidenceCount >= 2 &&
+    hasFactSupport &&
+    hasCompleteExecutionPath &&
+    !hasOnlySpeculativeCauses
+  ) {
+    // Facts + execution path confirm how the code works (evidenceConfidence: HIGH),
+    // but without a stack frame or explicit root_cause, diagnostic confidence caps at MEDIUM.
+    evidenceConfidence = fullCoverage ? 'high' : 'medium';
+    maxAllowed = 'medium';
+    rule = fullCoverage
+      ? 'observed_fact_with_execution_path'
+      : 'observed_fact_incomplete_coverage';
+  } else if (hasStackFrame || diagnosticEvidenceCount >= 1) {
+    maxAllowed = 'medium';
+    evidenceConfidence = diagnosticEvidenceCount >= 1 ? 'medium' : 'low';
+    rule = hasOnlySpeculativeCauses
+      ? 'speculative_cause_with_line_evidence'
+      : 'partial_diagnostic_evidence';
+  } else {
+    maxAllowed = 'low';
+    evidenceConfidence = contextualEvidenceCount > 0 ? 'medium' : 'low';
+    rule =
+      contextualEvidenceCount > 0
+        ? 'contextual_manifest_only_insufficient_evidence'
+        : 'insufficient_diagnostic_evidence';
+  }
+
+  const confidence = byRank[Math.min(rank[requested], rank[maxAllowed])];
+  return {
+    confidence,
+    diagnosisConfidence: confidence,
+    evidenceConfidence,
+    requested,
+    maxAllowed,
+    rule,
+    diagnosticEvidenceCount,
+    contextualEvidenceCount,
+    independentEvidenceFiles,
+    hasStackFrame,
+    hasRootCauseSupport,
+    hasFactSupport,
+    hasCompleteExecutionPath,
+    isDomainMismatch,
+    fullCoverage,
+  };
+}
+
+export function calibrateInvestigationConfidence(params) {
+  return calibrateInvestigationConfidenceWithReason(params).confidence;
 }
 
 function matchFrameToRepoFile(rawFile, safeFiles) {
@@ -147,14 +419,78 @@ const DEFAULT_INVESTIGATION_EXCERPT_FILES = 8;
 const DEFAULT_INVESTIGATION_EXCERPT_CHARS = 16000;
 const MAX_EXECUTION_PATHS = 8;
 
+const PATH_STOP_TOKENS = new Set([
+  'the', 'and', 'for', 'with', 'fails', 'fail', 'error', 'returns', 'wrong',
+  'when', 'from', 'does', 'not', 'backend', 'frontend', 'src', 'app', 'apps',
+  'server', 'client', 'api', 'internal', 'common', 'core', 'query', 'queries',
+  'mutation', 'mutations', 'component', 'components', 'model', 'models',
+  'results', 'result', 'parsing', 'routing', 'endpoint', 'endpoints', 'http',
+  'url', 'urls', 'route', 'routes', 'router', 'routers', 'rest',
+  // Framework & language names must not act as operation-symbol matchers
+  'django', 'express', 'fastapi', 'flask', 'react', 'nextjs', 'next',
+  'graphql', 'strawberry', 'apollo', 'python', 'javascript', 'typescript',
+  'node', 'spring', 'rails', 'laravel',
+]);
+
+function isLinkRelevantToInvestigation(
+  link,
+  excerptFileSet,
+  frameFileSet,
+  routeFile,
+  tokens,
+  isRoutingOnlyQuery = false
+) {
+  if (!link) return false;
+  if (tokens.size > 0) {
+    // Direct symbol/operation token match always counts as relevant
+    const symbolText = `${link.operationName || ''} ${link.rootField || ''} ${link.targetField || ''}`
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase();
+    const words = new Set(symbolText.split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+    for (const tok of tokens) {
+      if (words.has(tok)) return true;
+    }
+  }
+  // For pure URL-routing investigations, do not pull unrelated GraphQL cross-language links
+  // solely because an unrelated file appeared in sourceExcerpts via broad role overlap.
+  if (isRoutingOnlyQuery && link.provenance === 'graphql_root_field_match') {
+    return false;
+  }
+  if (link.sourcePath && (excerptFileSet.has(link.sourcePath) || frameFileSet.has(link.sourcePath))) {
+    return true;
+  }
+  if (link.targetPath && (excerptFileSet.has(link.targetPath) || frameFileSet.has(link.targetPath))) {
+    return true;
+  }
+  if (routeFile && (link.sourcePath === routeFile || link.targetPath === routeFile)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Reconstructs bounded, ordered, provenance-aware execution paths from retrieved
- * cross-language links and static graph edges. Never fabricates edges.
+ * cross-language links and static graph edges. Filters strictly by relevance to the
+ * current investigation's excerpts, stack frames, routes, and query tokens.
  */
-function reconstructExecutionPaths(context) {
+function reconstructExecutionPaths(context, options = {}) {
   const paths = [];
   const crossLinks = Array.isArray(context?.crossLanguageLinks) ? context.crossLanguageLinks : [];
   const matchedEdges = Array.isArray(context?.matchedEdges) ? context.matchedEdges : [];
+  const excerptFileSet = new Set((context?.sourceExcerpts || []).map((e) => e.filePath).filter(Boolean));
+  const frameFileSet = new Set((options.matchedFrames || []).map((f) => f.matchedPath).filter(Boolean));
+  const routeFile = options.relevantRoute?.relativePath || null;
+  const intentCategories = context?.questionIntent?.categories || [];
+  const isRoutingOnlyQuery =
+    intentCategories.includes('api_routing') &&
+    !intentCategories.includes('graphql') &&
+    !intentCategories.includes('authentication');
+  const queryTokens = new Set(
+    String(options.query || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !PATH_STOP_TOKENS.has(t))
+  );
 
   // Index 1-hop outgoing IMPORTS / CALLS edges by source file path
   const outgoingByFile = new Map();
@@ -176,8 +512,18 @@ function reconstructExecutionPaths(context) {
     });
   }
 
-  // 1. Cross-language paths: source op -> CROSS_LANGUAGE_CALLS -> backend handler -> 1-hop downstream
-  for (const link of crossLinks.slice(0, MAX_EXECUTION_PATHS)) {
+  // 1. Relevant cross-language paths only
+  const relevantCrossLinks = crossLinks.filter((link) =>
+    isLinkRelevantToInvestigation(
+      link,
+      excerptFileSet,
+      frameFileSet,
+      routeFile,
+      queryTokens,
+      isRoutingOnlyQuery
+    )
+  );
+  for (const link of relevantCrossLinks.slice(0, MAX_EXECUTION_PATHS)) {
     const steps = [
       {
         stage: 'source_operation',
@@ -221,10 +567,20 @@ function reconstructExecutionPaths(context) {
     });
   }
 
-  // 2. Include existing unresolved cross-language operations as explicit missing paths
-  const unresolvedOps = Array.isArray(context?.unresolvedCrossLanguageOps)
+  // 2. Relevant unresolved cross-language operations only
+  const unresolvedOps = (Array.isArray(context?.unresolvedCrossLanguageOps)
     ? context.unresolvedCrossLanguageOps
-    : [];
+    : []
+  ).filter((uop) =>
+    isLinkRelevantToInvestigation(
+      uop,
+      excerptFileSet,
+      frameFileSet,
+      routeFile,
+      queryTokens,
+      isRoutingOnlyQuery
+    )
+  );
   for (const uop of unresolvedOps.slice(0, 3)) {
     if (paths.length >= MAX_EXECUTION_PATHS) break;
     paths.push({
@@ -432,8 +788,6 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     maxTotalExcerptChars: DEFAULT_INVESTIGATION_EXCERPT_CHARS,
   });
 
-  const executionPaths = reconstructExecutionPaths(context);
-
   const relevantRouteNode = context.matchedNodes.find((n) => n.type === 'api_route') || null;
   const relevantRoute = relevantRouteNode
     ? {
@@ -445,6 +799,12 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
         endLine: relevantRouteNode.endLine,
       }
     : null;
+
+  const executionPaths = reconstructExecutionPaths(context, {
+    query: combinedQuery,
+    matchedFrames,
+    relevantRoute,
+  });
 
   const hasEvidence =
     matchedFrames.length > 0 ||
@@ -503,7 +863,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     ...context.sourceExcerpts.map((e) => e.filePath),
     ...matchedFrames.map((f) => f.matchedPath),
     ...(relevantRoute?.relativePath ? [relevantRoute.relativePath] : []),
-    ...(context.crossLanguageLinks || []).flatMap((l) => [l.sourcePath, l.targetPath].filter(Boolean)),
+    ...executionPaths.flatMap((p) => (p.steps || []).map((s) => s.filePath).filter(Boolean)),
   ]);
 
   const userPrompt = [
@@ -594,23 +954,30 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
 
   const potentialCauses = (Array.isArray(parsed.potentialCauses) ? parsed.potentialCauses : [])
     .filter((c) => c && typeof c.title === 'string' && typeof c.explanation === 'string')
-    .map((c) => {
-      const hasValidFile =
-        typeof c.filePath === 'string' &&
-        !isExcludedContextPath(c.filePath) &&
-        allowedFiles.has(c.filePath.trim());
-      return {
-        title: c.title.trim(),
-        kind: c.kind === 'fact' && hasValidFile ? 'fact' : 'hypothesis',
-        confidence: ['high', 'medium', 'low'].includes(String(c.confidence).toLowerCase())
-          ? String(c.confidence).toLowerCase()
-          : 'low',
-        explanation: c.explanation.trim(),
-        filePath: hasValidFile ? c.filePath.trim() : null,
-        lineStart: hasValidFile && Number.isFinite(Number(c.lineStart)) ? Math.max(1, Math.floor(Number(c.lineStart))) : null,
-        lineEnd: hasValidFile && Number.isFinite(Number(c.lineEnd)) ? Math.max(1, Math.floor(Number(c.lineEnd))) : null,
-      };
-    });
+    .map((c) => normalizeDiagnosticCause(c, allowedFiles));
+
+  const confidenceCalibration = calibrateInvestigationConfidenceWithReason({
+    requestedConfidence: parsed.confidence,
+    summary: parsed.summary,
+    evidence,
+    potentialCauses,
+    matchedFrames,
+    executionPaths,
+    context,
+  });
+
+  const limitations = [
+    'Static repository analysis combined with AI reasoning; verify against live runtime state.',
+  ];
+  if (confidenceCalibration.rule === 'domain_mismatch_no_diagnostic_evidence') {
+    limitations.push(
+      'Reported problem or technology does not match diagnostic implementation evidence in this repository.'
+    );
+  } else if (confidenceCalibration.rule === 'contextual_manifest_only_insufficient_evidence') {
+    limitations.push(
+      'Only contextual manifest/documentation files were cited; no matching implementation evidence was found.'
+    );
+  }
 
   return {
     summary: parsed.summary.trim(),
@@ -627,16 +994,15 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
       evidence: e.evidence || e.resolutionEvidence || null,
     })),
     executionPaths,
-    confidence: ['high', 'medium', 'low'].includes(String(parsed.confidence).toLowerCase())
-      ? String(parsed.confidence).toLowerCase()
-      : 'medium',
+    confidence: confidenceCalibration.confidence,
+    confidenceCalibration,
     debuggingSteps: Array.isArray(parsed.debuggingSteps)
       ? parsed.debuggingSteps.filter((s) => typeof s === 'string' && s.trim()).slice(0, 8)
       : [],
     missingInformation: Array.isArray(parsed.missingInformation)
       ? parsed.missingInformation.filter((s) => typeof s === 'string' && s.trim()).slice(0, 6)
       : [],
-    limitations: ['Static repository analysis combined with AI reasoning; verify against live runtime state.'],
+    limitations,
     aiAvailable: true,
     configured: true,
     fallbackUsed: false,

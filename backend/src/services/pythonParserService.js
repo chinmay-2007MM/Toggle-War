@@ -336,11 +336,95 @@ export function parsePythonSourceContent(relativePath, content, extension = '.py
   }
 }
 
+const PYTHON_PROJECT_MARKERS = new Set([
+  'pyproject.toml',
+  'manage.py',
+  'setup.py',
+  'setup.cfg',
+  'pytest.ini',
+  'pipfile',
+]);
+
+const TEST_DIR_SEGMENT_RE = /(^|\/)(tests?|__tests__|e2e|fuzz|cluster-fuzz-lite|fixtures?)(\/|$)/i;
+
+function normalizeRootPrefix(dir) {
+  if (!dir || dir === '.') return '';
+  const clean = path.posix.normalize(dir).replace(/^\/+|\/+$/g, '');
+  if (!clean || clean === '.' || clean === '..' || clean.startsWith('../')) return '';
+  return `${clean}/`;
+}
+
+/**
+ * Dynamically derives Python source roots from repository structure and project markers
+ * (e.g. pyproject.toml, manage.py, setup.py, <any>/src/, top-level app dirs) without
+ * hardcoding repository-specific paths. Excludes test/fixture directories.
+ */
+export function discoverPythonSourceRoots(discoveredFileSet) {
+  const roots = new Set(['']);
+  if (!discoveredFileSet || discoveredFileSet.size === 0) {
+    return [''];
+  }
+
+  const pyDirs = new Set();
+  for (const relPath of discoveredFileSet) {
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    if (!norm) continue;
+    const base = path.posix.basename(norm).toLowerCase();
+    const dir = path.posix.dirname(norm);
+
+    if (norm.endsWith('.py') || norm.endsWith('.pyi')) {
+      if (!TEST_DIR_SEGMENT_RE.test(norm)) {
+        // Track directories containing Python files so we can find nearest "src/" roots
+        let cur = dir;
+        while (cur && cur !== '.') {
+          pyDirs.add(cur);
+          if (path.posix.basename(cur).toLowerCase() === 'src') {
+            roots.add(normalizeRootPrefix(cur));
+          }
+          const parent = path.posix.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    }
+
+    if (PYTHON_PROJECT_MARKERS.has(base) && !TEST_DIR_SEGMENT_RE.test(norm)) {
+      const prefix = normalizeRootPrefix(dir);
+      roots.add(prefix);
+    }
+  }
+
+  // Also include <markerDir>/src/ when it actually contains Python files
+  for (const root of Array.from(roots)) {
+    const candidateSrc = root ? `${root}src` : 'src';
+    if (pyDirs.has(candidateSrc)) {
+      roots.add(`${candidateSrc}/`);
+    }
+  }
+
+  // Include single-segment conventional top-level Python source roots only if they contain Python files
+  for (const conventional of ['backend', 'server', 'app', 'api']) {
+    if (pyDirs.has(conventional)) {
+      roots.add(`${conventional}/`);
+    }
+  }
+
+  // Include parent directories of top-level Python package directories inside a Python project root
+  // (preferring deeper/more specific roots after repo root)
+  return Array.from(roots).sort((a, b) => a.length - b.length);
+}
+
 /**
  * Resolves a Python import specifier (absolute dotted or relative leading-dot)
  * against discovered repository files without escaping the repo root.
+ * Optional pythonSourceRoots allows callers to reuse discovered roots across an entire analysis.
  */
-export function resolvePythonImportTarget(sourceRelativePath, specifier, discoveredFileSet) {
+export function resolvePythonImportTarget(
+  sourceRelativePath,
+  specifier,
+  discoveredFileSet,
+  pythonSourceRoots = null
+) {
   if (!specifier || typeof specifier !== 'string') {
     return { resolutionStatus: 'unresolved', targetPath: null, packageName: null };
   }
@@ -349,6 +433,8 @@ export function resolvePythonImportTarget(sourceRelativePath, specifier, discove
   if (!trimmed) {
     return { resolutionStatus: 'unresolved', targetPath: null, packageName: null };
   }
+
+  const sourceIsTest = TEST_DIR_SEGMENT_RE.test(String(sourceRelativePath || '').replace(/\\/g, '/'));
 
   const tryPaths = (baseModulePath) => {
     const clean = path.posix.normalize(baseModulePath).replace(/^\/+/, '');
@@ -359,7 +445,9 @@ export function resolvePythonImportTarget(sourceRelativePath, specifier, discove
       `${clean}/__init__.py`,
     ];
     for (const c of candidates) {
-      if (discoveredFileSet.has(c)) return c;
+      if (!discoveredFileSet.has(c)) continue;
+      if (!sourceIsTest && TEST_DIR_SEGMENT_RE.test(c)) continue;
+      return c;
     }
     return null;
   };
@@ -386,16 +474,22 @@ export function resolvePythonImportTarget(sourceRelativePath, specifier, discove
     return { resolutionStatus: 'unresolved', targetPath: null, packageName: null };
   }
 
-  // Absolute dotted import (try repo root and common source roots)
+  // Absolute dotted import resolved across dynamically discovered Python source roots
   const asPath = trimmed.replace(/\./g, '/');
-  for (const prefix of ['', 'backend/', 'src/', 'app/', 'server/']) {
+  const roots = Array.isArray(pythonSourceRoots)
+    ? pythonSourceRoots
+    : discoverPythonSourceRoots(discoveredFileSet);
+
+  for (const prefix of roots) {
     const resolved = tryPaths(`${prefix}${asPath}`);
     if (resolved) {
       return {
         resolutionStatus: 'resolved',
         targetPath: resolved,
         packageName: null,
-        resolutionEvidence: 'python_module_import',
+        resolutionEvidence: prefix
+          ? `python_module_import:${prefix.replace(/\/$/, '')}`
+          : 'python_module_import',
       };
     }
   }
