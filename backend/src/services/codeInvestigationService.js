@@ -243,6 +243,7 @@ export function calibrateInvestigationConfidenceWithReason({
   matchedFrames,
   executionPaths,
   context,
+  hasExplicitError,
 }) {
   const rank = { low: 0, medium: 1, high: 2 };
   const byRank = ['low', 'medium', 'high'];
@@ -307,6 +308,11 @@ export function calibrateInvestigationConfidenceWithReason({
     (p) => p.kind === 'cross_language' && p.steps.length >= 2
   );
   const hasStackFrame = matchedFrames.length > 0;
+  // Treat incident-specific runtime evidence as present when a stack frame matched,
+  // an explicit errorMessage was supplied, or (for legacy direct unit-test callers)
+  // hasExplicitError was omitted.
+  const hasIncidentEvidence =
+    hasStackFrame || hasExplicitError === true || hasExplicitError === undefined;
 
   let maxAllowed = 'low';
   let evidenceConfidence = 'low';
@@ -334,13 +340,21 @@ export function calibrateInvestigationConfidenceWithReason({
     (independentEvidenceFiles >= 2 || hasCompleteExecutionPath) &&
     !hasOnlySpeculativeCauses
   ) {
-    maxAllowed = fullCoverage ? 'high' : 'medium';
     evidenceConfidence = 'high';
-    rule = fullCoverage
-      ? independentEvidenceFiles >= 2 && !hasCompleteExecutionPath
-        ? 'single_language_multi_file_root_cause'
-        : 'multi_source_supported_root_cause'
-      : 'multi_source_root_cause_incomplete_coverage';
+    if (!hasIncidentEvidence) {
+      // Strong static implementation evidence proves how the code works (evidenceConfidence: HIGH),
+      // but without a stack trace or explicit runtime error message, a broad symptom cannot
+      // receive HIGH incident diagnosis confidence.
+      maxAllowed = 'medium';
+      rule = 'implementation_evidence_without_runtime_confirmation';
+    } else {
+      maxAllowed = fullCoverage ? 'high' : 'medium';
+      rule = fullCoverage
+        ? independentEvidenceFiles >= 2 && !hasCompleteExecutionPath
+          ? 'single_language_multi_file_root_cause'
+          : 'multi_source_supported_root_cause'
+        : 'multi_source_root_cause_incomplete_coverage';
+    }
   } else if (
     diagnosticEvidenceCount >= 2 &&
     hasFactSupport &&
@@ -381,6 +395,8 @@ export function calibrateInvestigationConfidenceWithReason({
     contextualEvidenceCount,
     independentEvidenceFiles,
     hasStackFrame,
+    hasExplicitError: hasExplicitError === undefined ? null : Boolean(hasExplicitError),
+    hasIncidentEvidence,
     hasRootCauseSupport,
     hasFactSupport,
     hasCompleteExecutionPath,
@@ -1188,6 +1204,7 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     matchedFrames,
     executionPaths,
     context,
+    hasExplicitError: Boolean(errorMessage && errorMessage.trim()),
   });
 
   const limitations = [

@@ -262,11 +262,14 @@ test('Stage 1B.10C (7-12): diagnostic classification and deterministic server-si
     );
     assert.equal(neg.confidence, 'low');
 
-    // 12. Evidence-backed diagnosis WITH cross-language execution path allows HIGH
+    // 12. Evidence-backed diagnosis WITH cross-language execution path + explicit runtime error allows HIGH
     session.analysis = { ...session.analysis, pendingFiles: 0 };
     const backed = await investigateRepositoryBug(
       session,
-      { description: 'create_item mutation fails' },
+      {
+        description: 'create_item mutation fails',
+        errorMessage: 'IsAuthenticated permission denied',
+      },
       {
         geminiDeps: mockGemini({
           summary: 'create_item requires IsAuthenticated permission.',
