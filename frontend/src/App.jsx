@@ -323,6 +323,7 @@ export default function App() {
                 repositoryId={ingestedRepo.id}
                 repositoryName={ingestedRepo.name}
                 onOpenSource={setCodeViewerTarget}
+                onOpenAssistant={() => setActiveWorkspaceTab('assistant')}
               />
             )}
           </div>

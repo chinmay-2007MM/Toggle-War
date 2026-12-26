@@ -375,7 +375,12 @@ export async function retrieveRepositoryContext(session, question, options = {})
   const GENERIC_PATH_TOKENS = new Set([
     'backend', 'frontend', 'src', 'app', 'apps', 'server', 'client',
     'internal', 'common', 'core', 'query', 'queries', 'mutation', 'mutations',
-    'parsing', 'parse', 'routing',
+    'parsing', 'parse', 'routing', 'api', 'endpoint', 'endpoints',
+    'url', 'urls', 'route', 'routes', 'router', 'routers', 'rest',
+    // Framework & language names must not act as unrelated file/symbol matchers
+    'django', 'express', 'fastapi', 'flask', 'react', 'nextjs', 'next',
+    'graphql', 'strawberry', 'apollo', 'python', 'javascript', 'typescript',
+    'node', 'spring', 'rails', 'laravel',
   ]);
   const effectiveTokens = precisionMode
     ? tokens.filter((t) => {
@@ -702,6 +707,10 @@ export async function retrieveRepositoryContext(session, question, options = {})
 
   // Also boost endpoints of cross-language links for GraphQL / flow / matching bug queries
   const crossLinks = session?.crossLanguageLinks?.links || [];
+  const isRoutingOnlyQuery =
+    questionIntent.categories.includes('api_routing') &&
+    !questionIntent.categories.includes('graphql') &&
+    !questionIntent.categories.includes('authentication');
   const scoredCrossLinks = crossLinks
     .map((l) => {
       const lex = scoreFn(
@@ -710,6 +719,12 @@ export async function retrieveRepositoryContext(session, question, options = {})
           : `${l.operationName} ${l.rootField} ${l.targetField} ${l.sourcePath} ${l.targetPath}`,
         effectiveTokens
       );
+      if (precisionMode && lex === 0) {
+        return { link: l, score: 0 };
+      }
+      if (precisionMode && isRoutingOnlyQuery && l.provenance === 'graphql_root_field_match') {
+        return { link: l, score: 0 };
+      }
       const isFlowQuery =
         questionIntent.categories.includes('graphql') ||
         questionIntent.categories.includes('frontend_backend_flow');

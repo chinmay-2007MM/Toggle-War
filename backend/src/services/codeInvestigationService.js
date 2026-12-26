@@ -426,6 +426,8 @@ const PATH_STOP_TOKENS = new Set([
   'mutation', 'mutations', 'component', 'components', 'model', 'models',
   'results', 'result', 'parsing', 'routing', 'endpoint', 'endpoints', 'http',
   'url', 'urls', 'route', 'routes', 'router', 'routers', 'rest',
+  // Generic entity nouns must not match unrelated operations (e.g. AssignIssueToUser)
+  'user', 'users',
   // Framework & language names must not act as operation-symbol matchers
   'django', 'express', 'fastapi', 'flask', 'react', 'nextjs', 'next',
   'graphql', 'strawberry', 'apollo', 'python', 'javascript', 'typescript',
@@ -434,15 +436,44 @@ const PATH_STOP_TOKENS = new Set([
 
 function isLinkRelevantToInvestigation(
   link,
-  excerptFileSet,
   frameFileSet,
   routeFile,
   tokens,
+  rawQueryLower = '',
   isRoutingOnlyQuery = false
 ) {
   if (!link) return false;
+  // For pure URL-routing investigations, do not pull unrelated GraphQL cross-language links.
+  if (isRoutingOnlyQuery && link.provenance === 'graphql_root_field_match') {
+    return false;
+  }
+  // 1. Direct stack-trace frame match on either endpoint
+  if (link.sourcePath && frameFileSet.has(link.sourcePath)) {
+    return true;
+  }
+  if (link.targetPath && frameFileSet.has(link.targetPath)) {
+    return true;
+  }
+  // 2. Direct matched API route file match on either endpoint
+  if (routeFile && (link.sourcePath === routeFile || link.targetPath === routeFile)) {
+    return true;
+  }
+  // 3. Explicit mention of source/target path or filename in the bug query
+  if (rawQueryLower) {
+    const srcBase = link.sourcePath ? path.posix.basename(link.sourcePath).toLowerCase() : '';
+    const tgtBase = link.targetPath ? path.posix.basename(link.targetPath).toLowerCase() : '';
+    if (
+      (link.sourcePath && rawQueryLower.includes(link.sourcePath.toLowerCase())) ||
+      (link.targetPath && rawQueryLower.includes(link.targetPath.toLowerCase())) ||
+      (srcBase.length >= 6 && rawQueryLower.includes(srcBase)) ||
+      (tgtBase.length >= 6 && rawQueryLower.includes(tgtBase))
+    ) {
+      return true;
+    }
+  }
+  // 4. Direct operation/field/symbol token match against the query.
+  // NOTE: Never treat co-occurrence in retrieved sourceExcerpts as proof of a link.
   if (tokens.size > 0) {
-    // Direct symbol/operation token match always counts as relevant
     const symbolText = `${link.operationName || ''} ${link.rootField || ''} ${link.targetField || ''}`
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
       .toLowerCase();
@@ -451,33 +482,19 @@ function isLinkRelevantToInvestigation(
       if (words.has(tok)) return true;
     }
   }
-  // For pure URL-routing investigations, do not pull unrelated GraphQL cross-language links
-  // solely because an unrelated file appeared in sourceExcerpts via broad role overlap.
-  if (isRoutingOnlyQuery && link.provenance === 'graphql_root_field_match') {
-    return false;
-  }
-  if (link.sourcePath && (excerptFileSet.has(link.sourcePath) || frameFileSet.has(link.sourcePath))) {
-    return true;
-  }
-  if (link.targetPath && (excerptFileSet.has(link.targetPath) || frameFileSet.has(link.targetPath))) {
-    return true;
-  }
-  if (routeFile && (link.sourcePath === routeFile || link.targetPath === routeFile)) {
-    return true;
-  }
   return false;
 }
 
 /**
  * Reconstructs bounded, ordered, provenance-aware execution paths from retrieved
- * cross-language links and static graph edges. Filters strictly by relevance to the
- * current investigation's excerpts, stack frames, routes, and query tokens.
+ * cross-language links and static graph edges. Filters strictly by provenance and
+ * direct relevance to the investigation (symbol match, stack frame, route, or
+ * explicit path mention) — never by mere co-occurrence in retrieved excerpts.
  */
 function reconstructExecutionPaths(context, options = {}) {
   const paths = [];
   const crossLinks = Array.isArray(context?.crossLanguageLinks) ? context.crossLanguageLinks : [];
   const matchedEdges = Array.isArray(context?.matchedEdges) ? context.matchedEdges : [];
-  const excerptFileSet = new Set((context?.sourceExcerpts || []).map((e) => e.filePath).filter(Boolean));
   const frameFileSet = new Set((options.matchedFrames || []).map((f) => f.matchedPath).filter(Boolean));
   const routeFile = options.relevantRoute?.relativePath || null;
   const intentCategories = context?.questionIntent?.categories || [];
@@ -485,8 +502,12 @@ function reconstructExecutionPaths(context, options = {}) {
     intentCategories.includes('api_routing') &&
     !intentCategories.includes('graphql') &&
     !intentCategories.includes('authentication');
+  const rawQuery = String(options.query || '');
+  const rawQueryLower = rawQuery.toLowerCase();
   const queryTokens = new Set(
-    String(options.query || '')
+    rawQuery
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
       .toLowerCase()
       .split(/[^a-z0-9]+/)
       .filter((t) => t.length >= 3 && !PATH_STOP_TOKENS.has(t))
@@ -512,16 +533,21 @@ function reconstructExecutionPaths(context, options = {}) {
     });
   }
 
-  // 1. Relevant cross-language paths only
-  const relevantCrossLinks = crossLinks.filter((link) =>
-    isLinkRelevantToInvestigation(
-      link,
-      excerptFileSet,
-      frameFileSet,
-      routeFile,
-      queryTokens,
-      isRoutingOnlyQuery
-    )
+  // 1. Relevant cross-language paths only (must have verified link metadata)
+  const relevantCrossLinks = crossLinks.filter(
+    (link) =>
+      link &&
+      link.sourcePath &&
+      link.targetPath &&
+      link.provenance &&
+      isLinkRelevantToInvestigation(
+        link,
+        frameFileSet,
+        routeFile,
+        queryTokens,
+        rawQueryLower,
+        isRoutingOnlyQuery
+      )
   );
   for (const link of relevantCrossLinks.slice(0, MAX_EXECUTION_PATHS)) {
     const steps = [
@@ -574,10 +600,10 @@ function reconstructExecutionPaths(context, options = {}) {
   ).filter((uop) =>
     isLinkRelevantToInvestigation(
       uop,
-      excerptFileSet,
       frameFileSet,
       routeFile,
       queryTokens,
+      rawQueryLower,
       isRoutingOnlyQuery
     )
   );
@@ -603,6 +629,50 @@ function reconstructExecutionPaths(context, options = {}) {
   }
 
   return paths;
+}
+
+function partitionEvidenceAndFiles({
+  evidence = [],
+  matchedFrames = [],
+  relevantRoute = null,
+  executionPaths = [],
+  fallbackExcerpts = [],
+}) {
+  const diagnosticEvidence = evidence.filter(
+    (ev) => ev.filePath && !isContextualManifestPath(ev.filePath)
+  );
+  const contextualEvidence = evidence.filter(
+    (ev) => ev.filePath && isContextualManifestPath(ev.filePath)
+  );
+  const executionPathFiles = Array.from(
+    new Set(
+      executionPaths.flatMap((p) => (p.steps || []).map((s) => s.filePath).filter(Boolean))
+    )
+  );
+
+  // Build relatedFiles strictly from supporting evidence (frames, route, diagnostic
+  // evidence, and validated execution-path endpoints) rather than dumping every
+  // retrieved excerpt or contextual manifest.
+  const relatedSet = new Set([
+    ...matchedFrames.map((f) => f.matchedPath).filter(Boolean),
+    ...(relevantRoute?.relativePath ? [relevantRoute.relativePath] : []),
+    ...diagnosticEvidence.map((e) => e.filePath).filter(Boolean),
+    ...executionPathFiles,
+  ]);
+  if (relatedSet.size === 0 && fallbackExcerpts.length > 0) {
+    for (const ex of fallbackExcerpts) {
+      if (ex.filePath && !isContextualManifestPath(ex.filePath)) {
+        relatedSet.add(ex.filePath);
+      }
+    }
+  }
+
+  return {
+    diagnosticEvidence,
+    contextualEvidence,
+    executionPathFiles,
+    relatedFiles: Array.from(relatedSet),
+  };
 }
 
 function buildDeterministicInvestigation({
@@ -635,6 +705,14 @@ function buildDeterministicInvestigation({
       });
     }
   }
+
+  const partitioned = partitionEvidenceAndFiles({
+    evidence,
+    matchedFrames,
+    relevantRoute,
+    executionPaths,
+    fallbackExcerpts: context.sourceExcerpts,
+  });
 
   const potentialCauses = [];
   if (matchedFrames.length > 0) {
@@ -678,7 +756,10 @@ function buildDeterministicInvestigation({
     externalFrames,
     potentialCauses,
     evidence,
-    relatedFiles: Array.from(new Set(context.sourceExcerpts.map((e) => e.filePath))),
+    diagnosticEvidence: partitioned.diagnosticEvidence,
+    contextualEvidence: partitioned.contextualEvidence,
+    executionPathFiles: partitioned.executionPathFiles,
+    relatedFiles: partitioned.relatedFiles,
     relatedDependencies: context.matchedEdges.slice(0, 10).map((e) => ({
       type: e.type,
       source: e.source,
@@ -979,6 +1060,14 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     );
   }
 
+  const partitioned = partitionEvidenceAndFiles({
+    evidence,
+    matchedFrames,
+    relevantRoute,
+    executionPaths,
+    fallbackExcerpts: context.sourceExcerpts,
+  });
+
   return {
     summary: parsed.summary.trim(),
     relevantRoute,
@@ -986,7 +1075,10 @@ export async function investigateRepositoryBug(session, input = {}, deps = {}) {
     externalFrames,
     potentialCauses,
     evidence,
-    relatedFiles: Array.from(allowedFiles),
+    diagnosticEvidence: partitioned.diagnosticEvidence,
+    contextualEvidence: partitioned.contextualEvidence,
+    executionPathFiles: partitioned.executionPathFiles,
+    relatedFiles: partitioned.relatedFiles,
     relatedDependencies: context.matchedEdges.slice(0, 10).map((e) => ({
       type: e.type,
       source: e.source,
